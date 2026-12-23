@@ -59,17 +59,29 @@ describeDb("Settings, zones & blocks (integration)", () => {
       .send({ price_5: 250000 })
       .expect(403);
 
-    const updateRes = await request(app)
-      .put("/api/settings")
-      .set("Authorization", `Bearer ${ownerToken}`)
-      .send({ price_5: 250000, price_7: 550000 })
-      .expect(200);
+    // Giá là cấu hình dùng chung: ghi nhớ giá cũ và KHÔNG để lại giá mới sau test,
+    // nếu không các test đặt sân (chạy sau, hoặc lần chạy lại) sẽ thấy giá khác.
+    const before = (await request(app).get("/api/settings").expect(200)).body.settings;
 
-    expect(updateRes.body.settings.price_5).toBe(250000);
-    expect(updateRes.body.settings.price_7).toBe(550000);
+    try {
+      const updateRes = await request(app)
+        .put("/api/settings")
+        .set("Authorization", `Bearer ${ownerToken}`)
+        .send({ price_5: 250000, price_7: 550000 })
+        .expect(200);
 
-    const publicRes = await request(app).get("/api/settings").expect(200);
-    expect(publicRes.body.settings.price_5).toBe(250000);
+      expect(updateRes.body.settings.price_5).toBe(250000);
+      expect(updateRes.body.settings.price_7).toBe(550000);
+
+      const publicRes = await request(app).get("/api/settings").expect(200);
+      expect(publicRes.body.settings.price_5).toBe(250000);
+    } finally {
+      await request(app)
+        .put("/api/settings")
+        .set("Authorization", `Bearer ${ownerToken}`)
+        .send({ price_5: before.price_5, price_7: before.price_7 })
+        .expect(200);
+    }
   });
 
   it("creates block and rejects overlapping block on same zone", async () => {
