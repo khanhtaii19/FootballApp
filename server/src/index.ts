@@ -1,7 +1,8 @@
 import "dotenv/config";
 import app from "./app.js";
 import prisma from "./lib/prisma.js";
-import { startExpiryJob } from "./jobs/expire-bookings.job.js";
+import { startBackgroundJobs } from "./jobs/background.js";
+import { env } from "./lib/env.js";
 
 const PORT = process.env.PORT || 3000;
 
@@ -10,13 +11,13 @@ const server = app.listen(PORT, () => {
   console.log(`📋 Health check: http://localhost:${PORT}/api/health`);
 });
 
-// Job nền: nhả booking pending quá hạn thanh toán
-const stopExpiryJob = startExpiryJob();
+// Việc nền: nhả booking quá hạn, gửi email, nhắc giờ đá, kéo dài lịch cố định
+const stopBackgroundJobs = startBackgroundJobs();
 
 // Tắt server gọn gàng: dừng job, đóng kết nối, ngắt Prisma
 function shutdown(signal: string) {
   console.log(`\n${signal} nhận được, đang tắt server...`);
-  stopExpiryJob();
+  stopBackgroundJobs();
   server.close(async () => {
     await prisma.$disconnect();
     process.exit(0);

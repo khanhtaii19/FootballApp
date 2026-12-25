@@ -1,0 +1,3010 @@
+From 5df2b007717ea4c786a4fb516eb3d26407e29336 Mon Sep 17 00:00:00 2001
+From: t <a@b.c>
+Date: Tue, 24 Nov 2026 02:22:00 +0000
+Subject: [PATCH 1/5] feat(server): fail-fast production config, safer login
+ limiter and request logging
+
+- lib/env: validate environment once at startup; production refuses to boot
+  with missing/weak/sample JWT secrets, identical secrets, non-https origins
+  or missing DATABASE_URL, and reports every problem at once
+- trust proxy (default 1 in production) so rate limiting and logs see real IPs
+- rate limiter: one counter per limiter, login counts only failures, parallel
+  attempts are counted before results arrive, timers are unref'd; add a limit
+  on registration
+- request logger: JSON lines in production, no query string, skips /health
+---
+ .../ke-hoach-du-an.html                       |   0
+ server/.env.example                           |  16 ++
+ server/src/app.ts                             |  13 +-
+ server/src/index.ts                           |   3 +-
+ server/src/lib/env.ts                         | 156 ++++++++++++++++
+ server/src/lib/jwt.ts                         |   7 +-
+ server/src/middleware/rate-limit.ts           |  74 +++++---
+ server/src/middleware/request-logger.ts       |  64 +++++++
+ server/src/routes/auth.ts                     |   3 +-
+ server/src/tests/env.test.ts                  | 173 ++++++++++++++++++
+ server/src/tests/rate-limit.test.ts           | 116 ++++++++++++
+ server/src/tests/request-logger.test.ts       |  78 ++++++++
+ 12 files changed, 666 insertions(+), 37 deletions(-)
+ rename "K\341\272\277 ho\341\272\241ch d\341\273\261 \303\241n_ H\341\273\207 th\341\273\221ng \304\221\341\272\267t s\303\242n b\303\263ng.html" => docs/ke-hoach-du-an.html (100%)
+ create mode 100644 server/src/lib/env.ts
+ create mode 100644 server/src/middleware/request-logger.ts
+ create mode 100644 server/src/tests/env.test.ts
+ create mode 100644 server/src/tests/rate-limit.test.ts
+ create mode 100644 server/src/tests/request-logger.test.ts
+
+diff --git "a/K\341\272\277 ho\341\272\241ch d\341\273\261 \303\241n_ H\341\273\207 th\341\273\221ng \304\221\341\272\267t s\303\242n b\303\263ng.html" b/docs/ke-hoach-du-an.html
+similarity index 100%
+rename from "K\341\272\277 ho\341\272\241ch d\341\273\261 \303\241n_ H\341\273\207 th\341\273\221ng \304\221\341\272\267t s\303\242n b\303\263ng.html"
+rename to docs/ke-hoach-du-an.html
+diff --git a/server/.env.example b/server/.env.example
+index cc0a7ec..1a11bbc 100644
+--- a/server/.env.example
++++ b/server/.env.example
+@@ -19,3 +19,19 @@ JWT_REFRESH_EXPIRES_IN=7d
+ MAX_PENDING_BOOKINGS_PER_USER=3
+ # Chu kỳ job nhả booking quá hạn, tính bằng giây (mặc định 60)
+ EXPIRY_JOB_INTERVAL_SECONDS=60
++
++# ─── Production ─────────────────────────────────────
++# Ở NODE_ENV=production server từ chối khởi động nếu thiếu/yếu các giá trị sau.
++# (Khi dùng docker-compose.prod.yml thì đặt trong file .env ở thư mục gốc, xem docs/DEPLOY.md)
++#   JWT_SECRET, JWT_REFRESH_SECRET : ít nhất 32 ký tự, khác nhau, ngẫu nhiên (openssl rand -base64 48)
++#   CLIENT_URL                     : https://... (nhiều domain cách nhau bằng dấu phẩy)
++# Số proxy phía trước server (Caddy = 1). Mặc định: 1 ở production, tắt ở dev.
++# TRUST_PROXY=1
++# Tắt log từng request
++# LOG_REQUESTS=false
++
++# Tài khoản chủ sân khi chạy seed. Dev không cần đặt (có tài khoản demo).
++# Production BẮT BUỘC: mật khẩu ≥ 12 ký tự, có chữ hoa, chữ thường, số.
++# SEED_OWNER_EMAIL=chusan@example.com
++# SEED_OWNER_PASSWORD=
++
+diff --git a/server/src/app.ts b/server/src/app.ts
+index 0761a37..c175f1e 100644
+--- a/server/src/app.ts
++++ b/server/src/app.ts
+@@ -7,19 +7,26 @@ import { router as settingsRouter } from "./routes/settings.js";
+ import { router as zonesRouter } from "./routes/zones.js";
+ import { router as blocksRouter } from "./routes/blocks.js";
+ import { router as bookingsRouter } from "./routes/bookings.js";
++import { env } from "./lib/env.js";
++import { requestLogger } from "./middleware/request-logger.js";
+ 
+ const app = express();
+ 
++// Sau reverse proxy (Caddy) phải tin X-Forwarded-For để lấy đúng IP khách (rate limit, log)
++app.set("trust proxy", env.TRUST_PROXY);
++app.disable("x-powered-by");
++
+ // ─── Middleware ──────────────────────────────────────
+ 
++app.use(requestLogger({ enabled: env.LOG_REQUESTS, json: env.isProduction }));
+ app.use(helmet());
+ app.use(
+   cors({
+-    origin: process.env.CLIENT_URL || "http://localhost:5173",
++    origin: env.CLIENT_ORIGINS,
+     credentials: true,
+   })
+ );
+-app.use(express.json());
++app.use(express.json({ limit: "100kb" }));
+ 
+ // ─── Routes ─────────────────────────────────────────
+ 
+@@ -42,7 +49,7 @@ app.use(
+     console.error("❌ Unhandled error:", err.message);
+     res.status(500).json({
+       error: "Internal server error",
+-      ...(process.env.NODE_ENV === "development" && { detail: err.message }),
++      ...(env.NODE_ENV === "development" && { detail: err.message }),
+     });
+   }
+ );
+diff --git a/server/src/index.ts b/server/src/index.ts
+index 9ad4b09..ce4cc60 100644
+--- a/server/src/index.ts
++++ b/server/src/index.ts
+@@ -2,8 +2,9 @@ import "dotenv/config";
+ import app from "./app.js";
+ import prisma from "./lib/prisma.js";
+ import { startExpiryJob } from "./jobs/expire-bookings.job.js";
++import { env } from "./lib/env.js";
+ 
+-const PORT = process.env.PORT || 3000;
++const PORT = env.PORT;
+ 
+ const server = app.listen(PORT, () => {
+   console.log(`🚀 Server running at http://localhost:${PORT}`);
+diff --git a/server/src/lib/env.ts b/server/src/lib/env.ts
+new file mode 100644
+index 0000000..8e6c70b
+--- /dev/null
++++ b/server/src/lib/env.ts
+@@ -0,0 +1,156 @@
++import { z } from "zod";
++
++/**
++ * Đọc và kiểm tra biến môi trường MỘT LẦN khi khởi động.
++ * - Môi trường dev/test: có giá trị mặc định để chạy ngay.
++ * - Production: thiếu hoặc yếu là KHÔNG khởi động (fail fast), báo rõ từng lỗi.
++ */
++
++export type NodeEnv = "development" | "test" | "production";
++
++export interface AppEnv {
++  NODE_ENV: NodeEnv;
++  isProduction: boolean;
++  PORT: number;
++  DATABASE_URL: string | undefined;
++  /** Các origin được phép gọi API (CORS). */
++  CLIENT_ORIGINS: string[];
++  JWT_SECRET: string;
++  JWT_REFRESH_SECRET: string;
++  JWT_EXPIRES_IN: string;
++  JWT_REFRESH_EXPIRES_IN: string;
++  /** Số proxy phía trước server (Caddy = 1) để lấy đúng IP khách. */
++  TRUST_PROXY: boolean | number | string;
++  LOG_REQUESTS: boolean;
++}
++
++export class EnvError extends Error {
++  issues: string[];
++
++  constructor(issues: string[]) {
++    super(
++      `Cấu hình môi trường không hợp lệ:\n${issues.map((i) => `  - ${i}`).join("\n")}`
++    );
++    this.name = "EnvError";
++    this.issues = issues;
++  }
++}
++
++const DEV_JWT_SECRET = "dev-secret";
++const DEV_JWT_REFRESH_SECRET = "dev-refresh-secret";
++
++// Dấu hiệu của secret mẫu/yếu (ví dụ "dev-secret-change-in-production")
++const WEAK_SECRET = /dev-|change|example|password|secret123/i;
++const MIN_SECRET_LENGTH = 32;
++const DURATION = /^\d+[smhd]$/;
++
++function parseTrustProxy(
++  value: string | undefined,
++  isProduction: boolean
++): boolean | number | string {
++  if (value === undefined || value.trim() === "") return isProduction ? 1 : false;
++  const v = value.trim();
++  if (v === "true") return true;
++  if (v === "false") return false;
++  if (/^\d+$/.test(v)) return Number(v);
++  return v; // danh sách IP/CIDR theo cú pháp của Express
++}
++
++function isHttpsOrLocalhost(origin: string): boolean {
++  return origin.startsWith("https://") || /^http:\/\/localhost(:\d+)?$/.test(origin);
++}
++
++export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
++  const issues: string[] = [];
++
++  const rawNodeEnv = source.NODE_ENV;
++  const NODE_ENV: NodeEnv =
++    rawNodeEnv === "production" || rawNodeEnv === "test" ? rawNodeEnv : "development";
++  const isProduction = NODE_ENV === "production";
++
++  // ─── PORT ───
++  const portResult = z.coerce
++    .number()
++    .int()
++    .min(1)
++    .max(65535)
++    .safeParse(source.PORT === undefined || source.PORT === "" ? 3000 : source.PORT);
++  if (!portResult.success) issues.push("PORT phải là số nguyên từ 1 đến 65535");
++  const PORT = portResult.success ? portResult.data : 3000;
++
++  // ─── DATABASE_URL ───
++  const DATABASE_URL = source.DATABASE_URL?.trim() || undefined;
++  if (isProduction && !DATABASE_URL) {
++    issues.push("DATABASE_URL là bắt buộc ở production");
++  } else if (DATABASE_URL && !/^postgres(ql)?:\/\//.test(DATABASE_URL)) {
++    issues.push("DATABASE_URL phải bắt đầu bằng postgresql://");
++  }
++
++  // ─── CLIENT_URL (CORS) ───
++  const rawOrigins = (source.CLIENT_URL?.trim() || "http://localhost:5173")
++    .split(",")
++    .map((o) => o.trim().replace(/\/+$/, ""))
++    .filter(Boolean);
++  for (const origin of rawOrigins) {
++    if (!z.string().url().safeParse(origin).success) {
++      issues.push(`CLIENT_URL chứa địa chỉ không hợp lệ: "${origin}"`);
++    } else if (isProduction && !isHttpsOrLocalhost(origin)) {
++      issues.push(`CLIENT_URL phải dùng https:// ở production (đang là "${origin}")`);
++    }
++  }
++
++  // ─── JWT ───
++  let JWT_SECRET = source.JWT_SECRET?.trim() || "";
++  let JWT_REFRESH_SECRET = source.JWT_REFRESH_SECRET?.trim() || "";
++
++  if (isProduction) {
++    for (const [name, value] of [
++      ["JWT_SECRET", JWT_SECRET],
++      ["JWT_REFRESH_SECRET", JWT_REFRESH_SECRET],
++    ] as const) {
++      if (!value) {
++        issues.push(`${name} là bắt buộc ở production`);
++      } else if (value.length < MIN_SECRET_LENGTH) {
++        issues.push(`${name} phải dài ít nhất ${MIN_SECRET_LENGTH} ký tự`);
++      } else if (WEAK_SECRET.test(value)) {
++        issues.push(
++          `${name} đang là giá trị mẫu/yếu, hãy tạo chuỗi ngẫu nhiên (openssl rand -base64 48)`
++        );
++      }
++    }
++    if (JWT_SECRET && JWT_SECRET === JWT_REFRESH_SECRET) {
++      issues.push("JWT_SECRET và JWT_REFRESH_SECRET phải khác nhau");
++    }
++  } else {
++    JWT_SECRET ||= DEV_JWT_SECRET;
++    JWT_REFRESH_SECRET ||= DEV_JWT_REFRESH_SECRET;
++  }
++
++  const JWT_EXPIRES_IN = source.JWT_EXPIRES_IN?.trim() || "15m";
++  const JWT_REFRESH_EXPIRES_IN = source.JWT_REFRESH_EXPIRES_IN?.trim() || "7d";
++  if (!DURATION.test(JWT_EXPIRES_IN)) {
++    issues.push('JWT_EXPIRES_IN phải có dạng như "15m", "1h", "7d"');
++  }
++  if (!DURATION.test(JWT_REFRESH_EXPIRES_IN)) {
++    issues.push('JWT_REFRESH_EXPIRES_IN phải có dạng như "15m", "1h", "7d"');
++  }
++
++  if (issues.length > 0) throw new EnvError(issues);
++
++  return {
++    NODE_ENV,
++    isProduction,
++    PORT,
++    DATABASE_URL,
++    CLIENT_ORIGINS: rawOrigins,
++    JWT_SECRET,
++    JWT_REFRESH_SECRET,
++    JWT_EXPIRES_IN,
++    JWT_REFRESH_EXPIRES_IN,
++    TRUST_PROXY: parseTrustProxy(source.TRUST_PROXY, isProduction),
++    LOG_REQUESTS: source.LOG_REQUESTS !== "false" && NODE_ENV !== "test",
++  };
++}
++
++/** Giá trị đã kiểm tra, tính một lần khi import. Sai cấu hình production thì ném EnvError ngay. */
++export const env: AppEnv = loadEnv();
+diff --git a/server/src/lib/jwt.ts b/server/src/lib/jwt.ts
+index 55f6511..b211e33 100644
+--- a/server/src/lib/jwt.ts
++++ b/server/src/lib/jwt.ts
+@@ -1,4 +1,5 @@
+ import jwt, { type SignOptions } from "jsonwebtoken";
++import { env } from "./env.js";
+ 
+ // ─── Types ───────────────────────────────────────────
+ 
+@@ -14,10 +15,8 @@ interface TokenPair {
+ 
+ // ─── Config ──────────────────────────────────────────
+ 
+-const JWT_SECRET = process.env.JWT_SECRET || "dev-secret";
+-const JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || "dev-refresh-secret";
+-const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || "15m";
+-const JWT_REFRESH_EXPIRES_IN = process.env.JWT_REFRESH_EXPIRES_IN || "7d";
++// Giá trị đã được kiểm tra ở lib/env.ts (production không có giá trị mặc định)
++const { JWT_SECRET, JWT_REFRESH_SECRET, JWT_EXPIRES_IN, JWT_REFRESH_EXPIRES_IN } = env;
+ 
+ // ─── Generate tokens ────────────────────────────────
+ 
+diff --git a/server/src/middleware/rate-limit.ts b/server/src/middleware/rate-limit.ts
+index 656763e..2942999 100644
+--- a/server/src/middleware/rate-limit.ts
++++ b/server/src/middleware/rate-limit.ts
+@@ -1,12 +1,16 @@
+-import { Request, Response, NextFunction } from "express";
++import type { NextFunction, Request, Response } from "express";
+ 
+ /**
+- * Bộ giới hạn đăng nhập sai — rate limiter đơn giản dùng bộ nhớ.
+- * Mỗi IP chỉ được thử tối đa `maxAttempts` lần trong `windowMs`.
+- * Nếu vượt quá, trả 429 (Too Many Requests).
++ * Giới hạn số lần gọi theo IP — rate limiter đơn giản dùng bộ nhớ.
++ * Mỗi IP chỉ được tối đa `maxAttempts` lần trong `windowMs`; vượt quá thì trả 429.
+  *
+- * Ghi chú: Production nên dùng Redis thay vì Map trong bộ nhớ
+- * để hoạt động đúng khi có nhiều instance.
++ * - Mỗi lần gọi `rateLimit()` tạo bộ đếm RIÊNG, nên đăng nhập và đăng ký
++ *   không dùng chung hạn mức.
++ * - `countOnlyFailures`: chỉ tính các lần thất bại (status >= 400). Dùng cho đăng nhập,
++ *   để người dùng đăng nhập đúng nhiều lần (hoặc nhiều người chung IP) không bị khóa oan.
++ *
++ * Ghi chú: sau reverse proxy phải đặt TRUST_PROXY, nếu không mọi người cùng một IP (của proxy).
++ * Chạy nhiều instance thì nên dùng Redis thay vì Map trong bộ nhớ.
+  */
+ 
+ interface AttemptRecord {
+@@ -14,40 +18,44 @@ interface AttemptRecord {
+   resetAt: number;
+ }
+ 
+-const attempts = new Map<string, AttemptRecord>();
+-
+-// Dọn dẹp bộ nhớ mỗi 5 phút
+-setInterval(
+-  () => {
+-    const now = Date.now();
+-    for (const [key, record] of attempts) {
+-      if (record.resetAt <= now) {
+-        attempts.delete(key);
+-      }
+-    }
+-  },
+-  5 * 60 * 1000
+-);
++interface Options {
++  windowMs?: number;
++  maxAttempts?: number;
++  countOnlyFailures?: boolean;
++}
+ 
+ export function rateLimit({
+   windowMs = 15 * 60 * 1000, // 15 phút
+-  maxAttempts = 10, // tối đa 10 lần
+-} = {}) {
++  maxAttempts = 10,
++  countOnlyFailures = false,
++}: Options = {}) {
++  const attempts = new Map<string, AttemptRecord>();
++
++  // Dọn bộ nhớ định kỳ; unref để không giữ tiến trình sống chỉ vì bộ đếm
++  const cleaner = setInterval(
++    () => {
++      const now = Date.now();
++      for (const [key, record] of attempts) {
++        if (record.resetAt <= now) attempts.delete(key);
++      }
++    },
++    Math.min(windowMs, 5 * 60 * 1000)
++  );
++  cleaner.unref();
++
+   return (req: Request, res: Response, next: NextFunction) => {
+     const key = req.ip || req.socket.remoteAddress || "unknown";
+     const now = Date.now();
+ 
+-    const record = attempts.get(key);
+-
++    let record = attempts.get(key);
+     if (!record || record.resetAt <= now) {
+-      // Tạo mới hoặc reset
+-      attempts.set(key, { count: 1, resetAt: now + windowMs });
+-      next();
+-      return;
++      record = { count: 0, resetAt: now + windowMs };
++      attempts.set(key, record);
+     }
+ 
+     if (record.count >= maxAttempts) {
+       const retryAfter = Math.ceil((record.resetAt - now) / 1000);
++      res.setHeader("Retry-After", String(retryAfter));
+       res.status(429).json({
+         error: "Quá nhiều lần thử. Vui lòng đợi rồi thử lại.",
+         retryAfterSeconds: retryAfter,
+@@ -56,6 +64,16 @@ export function rateLimit({
+     }
+ 
+     record.count++;
++
++    if (countOnlyFailures) {
++      // Tính trước rồi hoàn lại nếu thành công: nhờ vậy nhiều request song song
++      // cũng không lách được giới hạn trước khi kịp có kết quả.
++      const owner = record;
++      res.on("finish", () => {
++        if (res.statusCode < 400 && owner.count > 0) owner.count--;
++      });
++    }
++
+     next();
+   };
+ }
+diff --git a/server/src/middleware/request-logger.ts b/server/src/middleware/request-logger.ts
+new file mode 100644
+index 0000000..918f7de
+--- /dev/null
++++ b/server/src/middleware/request-logger.ts
+@@ -0,0 +1,64 @@
++import type { NextFunction, Request, Response } from "express";
++
++export interface RequestLogEntry {
++  time: string;
++  method: string;
++  path: string;
++  status: number;
++  durationMs: number;
++  ip: string;
++  userId?: string;
++}
++
++interface Options {
++  /** false: tắt hẳn (ví dụ khi chạy test). */
++  enabled?: boolean;
++  /** true: mỗi dòng là một JSON (dễ lọc/tìm kiếm khi chạy thật). */
++  json?: boolean;
++  write?: (line: string) => void;
++  /** Bỏ qua các đường dẫn này (health check gọi liên tục sẽ làm nhiễu log). */
++  ignorePaths?: string[];
++}
++
++/**
++ * Ghi một dòng log cho mỗi request khi phản hồi xong: method, đường dẫn, mã trạng thái, thời gian.
++ * Không ghi query string, header hay body để tránh lộ token/mật khẩu.
++ */
++export function requestLogger({
++  enabled = true,
++  json = false,
++  write = (line) => process.stdout.write(`${line}\n`),
++  ignorePaths = ["/api/health"],
++}: Options = {}) {
++  return (req: Request, res: Response, next: NextFunction) => {
++    if (!enabled) {
++      next();
++      return;
++    }
++
++    const started = process.hrtime.bigint();
++
++    res.on("finish", () => {
++      const path = req.originalUrl.split("?")[0];
++      if (ignorePaths.includes(path)) return;
++
++      const entry: RequestLogEntry = {
++        time: new Date().toISOString(),
++        method: req.method,
++        path,
++        status: res.statusCode,
++        durationMs: Math.round(Number(process.hrtime.bigint() - started) / 1e5) / 10,
++        ip: req.ip ?? "unknown",
++        ...(req.user?.userId && { userId: req.user.userId }),
++      };
++
++      write(
++        json
++          ? JSON.stringify(entry)
++          : `${entry.method} ${entry.path} ${entry.status} ${entry.durationMs}ms`
++      );
++    });
++
++    next();
++  };
++}
+diff --git a/server/src/routes/auth.ts b/server/src/routes/auth.ts
+index 5c3eb71..b611fa2 100644
+--- a/server/src/routes/auth.ts
++++ b/server/src/routes/auth.ts
+@@ -27,6 +27,7 @@ function handleAuthError(error: unknown, res: Response) {
+ 
+ router.post(
+   "/auth/register",
++  rateLimit({ windowMs: 60 * 60 * 1000, maxAttempts: 20 }), // chống tạo tài khoản hàng loạt
+   validate(registerSchema),
+   async (req: Request, res: Response) => {
+     try {
+@@ -45,7 +46,7 @@ router.post(
+ 
+ router.post(
+   "/auth/login",
+-  rateLimit({ windowMs: 15 * 60 * 1000, maxAttempts: 10 }),
++  rateLimit({ windowMs: 15 * 60 * 1000, maxAttempts: 10, countOnlyFailures: true }),
+   validate(loginSchema),
+   async (req: Request, res: Response) => {
+     try {
+diff --git a/server/src/tests/env.test.ts b/server/src/tests/env.test.ts
+new file mode 100644
+index 0000000..846eca6
+--- /dev/null
++++ b/server/src/tests/env.test.ts
+@@ -0,0 +1,173 @@
++import { describe, expect, it } from "vitest";
++import { EnvError, loadEnv } from "../lib/env.js";
++
++const STRONG_A = "k3J9xQ7mVb2LzP8wRt5YhN1cFd6GsAe0UoIq4XyZ";
++const STRONG_B = "Tz8Wn2Qe5Ra9Lk1Vb7Hc3Xs6Dm4Fp0Yg+JuNiOt/Ar";
++
++const production = (
++  overrides: Record<string, string | undefined> = {}
++): NodeJS.ProcessEnv => ({
++  NODE_ENV: "production",
++  DATABASE_URL: "postgresql://sanbong:pw@db:5432/sanbong?schema=public",
++  CLIENT_URL: "https://sanbong.example.com",
++  JWT_SECRET: STRONG_A,
++  JWT_REFRESH_SECRET: STRONG_B,
++  ...overrides,
++});
++
++function issuesOf(source: NodeJS.ProcessEnv): string[] {
++  try {
++    loadEnv(source);
++  } catch (error) {
++    if (error instanceof EnvError) return error.issues;
++    throw error;
++  }
++  return [];
++}
++
++describe("loadEnv in development and test", () => {
++  it("works with no variables at all, using safe local defaults", () => {
++    const env = loadEnv({});
++    expect(env).toMatchObject({
++      NODE_ENV: "development",
++      isProduction: false,
++      PORT: 3000,
++      CLIENT_ORIGINS: ["http://localhost:5173"],
++      JWT_SECRET: "dev-secret",
++      JWT_REFRESH_SECRET: "dev-refresh-secret",
++      JWT_EXPIRES_IN: "15m",
++      JWT_REFRESH_EXPIRES_IN: "7d",
++      TRUST_PROXY: false,
++      LOG_REQUESTS: true,
++    });
++  });
++
++  it("treats unknown NODE_ENV values as development", () => {
++    expect(loadEnv({ NODE_ENV: "staging" }).NODE_ENV).toBe("development");
++  });
++
++  it("does not log requests during tests", () => {
++    expect(loadEnv({ NODE_ENV: "test" }).LOG_REQUESTS).toBe(false);
++  });
++
++  it("allows the sample secrets from .env.example", () => {
++    expect(() =>
++      loadEnv({
++        JWT_SECRET: "dev-secret-change-in-production",
++        JWT_REFRESH_SECRET: "dev-refresh-secret-change-in-production",
++      })
++    ).not.toThrow();
++  });
++});
++
++describe("loadEnv in production", () => {
++  it("accepts a complete, strong configuration", () => {
++    const env = loadEnv(production());
++    expect(env.isProduction).toBe(true);
++    expect(env.JWT_SECRET).toBe(STRONG_A);
++    expect(env.CLIENT_ORIGINS).toEqual(["https://sanbong.example.com"]);
++    expect(env.TRUST_PROXY).toBe(1); // sau Caddy
++  });
++
++  it("refuses to start without secrets or database", () => {
++    const issues = issuesOf({
++      NODE_ENV: "production",
++      CLIENT_URL: "https://x.example.com",
++    });
++    expect(issues).toEqual(
++      expect.arrayContaining([
++        expect.stringContaining("DATABASE_URL"),
++        expect.stringContaining("JWT_SECRET là bắt buộc"),
++        expect.stringContaining("JWT_REFRESH_SECRET là bắt buộc"),
++      ])
++    );
++  });
++
++  it("refuses the sample secrets from .env.example", () => {
++    const issues = issuesOf(
++      production({
++        JWT_SECRET: "dev-secret-change-in-production-padding-padding",
++        JWT_REFRESH_SECRET: "dev-refresh-secret-change-in-production-padding",
++      })
++    );
++    expect(issues.filter((i) => i.includes("mẫu/yếu"))).toHaveLength(2);
++  });
++
++  it("refuses short secrets", () => {
++    expect(issuesOf(production({ JWT_SECRET: "k3J9xQ7mVb2L" }))).toEqual([
++      expect.stringContaining("ít nhất 32 ký tự"),
++    ]);
++  });
++
++  it("refuses identical access and refresh secrets", () => {
++    expect(issuesOf(production({ JWT_REFRESH_SECRET: STRONG_A }))).toEqual([
++      expect.stringContaining("phải khác nhau"),
++    ]);
++  });
++
++  it("requires https for client origins, except localhost", () => {
++    expect(issuesOf(production({ CLIENT_URL: "http://sanbong.example.com" }))).toEqual([
++      expect.stringContaining("https://"),
++    ]);
++    expect(() =>
++      loadEnv(production({ CLIENT_URL: "http://localhost:8080" }))
++    ).not.toThrow();
++  });
++
++  it("reports every problem at once, not just the first", () => {
++    const issues = issuesOf({
++      NODE_ENV: "production",
++      PORT: "abc",
++      CLIENT_URL: "ftp//x",
++    });
++    expect(issues.length).toBeGreaterThanOrEqual(4);
++  });
++
++  it("describes all issues in the error message", () => {
++    expect(() => loadEnv({ NODE_ENV: "production" })).toThrow(/JWT_SECRET là bắt buộc/);
++  });
++});
++
++describe("loadEnv individual settings", () => {
++  it("parses PORT and rejects invalid ports", () => {
++    expect(loadEnv({ PORT: "8080" }).PORT).toBe(8080);
++    expect(issuesOf({ PORT: "0" })).toEqual([expect.stringContaining("PORT")]);
++    expect(issuesOf({ PORT: "70000" })).toEqual([expect.stringContaining("PORT")]);
++    expect(issuesOf({ PORT: "abc" })).toEqual([expect.stringContaining("PORT")]);
++  });
++
++  it("supports several CORS origins and trims trailing slashes", () => {
++    expect(
++      loadEnv({ CLIENT_URL: "http://localhost:5173/, https://app.example.com" })
++        .CLIENT_ORIGINS
++    ).toEqual(["http://localhost:5173", "https://app.example.com"]);
++  });
++
++  it.each([
++    ["true", true],
++    ["false", false],
++    ["2", 2],
++    ["loopback, 10.0.0.0/8", "loopback, 10.0.0.0/8"],
++  ])("parses TRUST_PROXY=%s", (value, expected) => {
++    expect(loadEnv({ TRUST_PROXY: value }).TRUST_PROXY).toBe(expected);
++  });
++
++  it("validates token lifetimes", () => {
++    expect(
++      loadEnv({ JWT_EXPIRES_IN: "1h", JWT_REFRESH_EXPIRES_IN: "30d" }).JWT_EXPIRES_IN
++    ).toBe("1h");
++    expect(issuesOf({ JWT_EXPIRES_IN: "soon" })).toEqual([
++      expect.stringContaining("JWT_EXPIRES_IN"),
++    ]);
++  });
++
++  it("rejects a DATABASE_URL that is not PostgreSQL", () => {
++    expect(issuesOf({ DATABASE_URL: "mysql://u:p@h/db" })).toEqual([
++      expect.stringContaining("postgresql://"),
++    ]);
++  });
++
++  it("lets operators turn request logging off", () => {
++    expect(loadEnv({ LOG_REQUESTS: "false" }).LOG_REQUESTS).toBe(false);
++  });
++});
+diff --git a/server/src/tests/rate-limit.test.ts b/server/src/tests/rate-limit.test.ts
+new file mode 100644
+index 0000000..be7d48f
+--- /dev/null
++++ b/server/src/tests/rate-limit.test.ts
+@@ -0,0 +1,116 @@
++import { EventEmitter } from "node:events";
++import type { NextFunction, Request, Response } from "express";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { rateLimit } from "../middleware/rate-limit.js";
++
++function fakeRequest(ip = "1.2.3.4") {
++  return { ip, socket: { remoteAddress: ip } } as unknown as Request;
++}
++
++function fakeResponse() {
++  const res = new EventEmitter() as EventEmitter & {
++    statusCode: number;
++    headers: Record<string, string>;
++    body?: unknown;
++  };
++  res.statusCode = 200;
++  res.headers = {};
++  return Object.assign(res, {
++    setHeader(name: string, value: string) {
++      res.headers[name] = value;
++      return res;
++    },
++    status(code: number) {
++      res.statusCode = code;
++      return res;
++    },
++    json(body: unknown) {
++      res.body = body;
++      return res;
++    },
++  });
++}
++
++/** Chạy một request qua middleware; trả về true nếu được cho qua. `finishWith` mô phỏng mã trạng thái cuối. */
++function hit(limiter: ReturnType<typeof rateLimit>, ip: string, finishWith = 200) {
++  const res = fakeResponse();
++  const next = vi.fn() as unknown as NextFunction;
++  limiter(fakeRequest(ip), res as unknown as Response, next);
++  const passed = (next as unknown as ReturnType<typeof vi.fn>).mock.calls.length > 0;
++  if (passed) {
++    res.statusCode = finishWith;
++    res.emit("finish");
++  }
++  return { passed, res };
++}
++
++describe("rateLimit", () => {
++  beforeEach(() => vi.useFakeTimers({ now: new Date("2030-01-01T00:00:00Z") }));
++  afterEach(() => vi.useRealTimers());
++
++  it("lets requests through until the limit and then answers 429 with Retry-After", () => {
++    const limiter = rateLimit({ windowMs: 60_000, maxAttempts: 3 });
++
++    expect(hit(limiter, "1.1.1.1").passed).toBe(true);
++    expect(hit(limiter, "1.1.1.1").passed).toBe(true);
++    expect(hit(limiter, "1.1.1.1").passed).toBe(true);
++
++    const blocked = hit(limiter, "1.1.1.1");
++    expect(blocked.passed).toBe(false);
++    expect(blocked.res.statusCode).toBe(429);
++    expect(blocked.res.headers["Retry-After"]).toBe("60");
++  });
++
++  it("counts each IP separately", () => {
++    const limiter = rateLimit({ maxAttempts: 1 });
++    expect(hit(limiter, "1.1.1.1").passed).toBe(true);
++    expect(hit(limiter, "1.1.1.1").passed).toBe(false);
++    expect(hit(limiter, "2.2.2.2").passed).toBe(true);
++  });
++
++  it("opens again after the window", () => {
++    const limiter = rateLimit({ windowMs: 60_000, maxAttempts: 1 });
++    expect(hit(limiter, "1.1.1.1").passed).toBe(true);
++    expect(hit(limiter, "1.1.1.1").passed).toBe(false);
++
++    vi.advanceTimersByTime(60_001);
++    expect(hit(limiter, "1.1.1.1").passed).toBe(true);
++  });
++
++  it("gives every limiter its own counter", () => {
++    const login = rateLimit({ maxAttempts: 1 });
++    const register = rateLimit({ maxAttempts: 1 });
++    expect(hit(login, "1.1.1.1").passed).toBe(true);
++    expect(hit(login, "1.1.1.1").passed).toBe(false);
++    expect(hit(register, "1.1.1.1").passed).toBe(true); // không bị ảnh hưởng bởi login
++  });
++
++  describe("countOnlyFailures", () => {
++    it("does not lock out successful requests", () => {
++      const limiter = rateLimit({ maxAttempts: 2, countOnlyFailures: true });
++      for (let i = 0; i < 10; i++) {
++        expect(hit(limiter, "1.1.1.1", 200).passed).toBe(true);
++      }
++    });
++
++    it("blocks after enough failures, even if earlier requests succeeded", () => {
++      const limiter = rateLimit({ maxAttempts: 2, countOnlyFailures: true });
++      expect(hit(limiter, "1.1.1.1", 200).passed).toBe(true);
++      expect(hit(limiter, "1.1.1.1", 401).passed).toBe(true);
++      expect(hit(limiter, "1.1.1.1", 401).passed).toBe(true);
++      expect(hit(limiter, "1.1.1.1", 200).passed).toBe(false);
++    });
++
++    it("counts parallel attempts before their results arrive", () => {
++      const limiter = rateLimit({ maxAttempts: 2, countOnlyFailures: true });
++      // 3 request cùng lúc, chưa cái nào kết thúc
++      const results = [1, 2, 3].map(() => {
++        const res = fakeResponse();
++        const next = vi.fn() as unknown as NextFunction;
++        limiter(fakeRequest("1.1.1.1"), res as unknown as Response, next);
++        return (next as unknown as ReturnType<typeof vi.fn>).mock.calls.length > 0;
++      });
++      expect(results).toEqual([true, true, false]);
++    });
++  });
++});
+diff --git a/server/src/tests/request-logger.test.ts b/server/src/tests/request-logger.test.ts
+new file mode 100644
+index 0000000..bb7a938
+--- /dev/null
++++ b/server/src/tests/request-logger.test.ts
+@@ -0,0 +1,78 @@
++import { EventEmitter } from "node:events";
++import type { NextFunction, Request, Response } from "express";
++import { describe, expect, it, vi } from "vitest";
++import { requestLogger } from "../middleware/request-logger.js";
++
++function run(
++  options: Parameters<typeof requestLogger>[0],
++  reqOverrides: Record<string, unknown> = {},
++  status = 200
++) {
++  const lines: string[] = [];
++  const middleware = requestLogger({ ...options, write: (line) => lines.push(line) });
++
++  const req = {
++    method: "GET",
++    originalUrl: "/api/bookings?date=2030-01-01",
++    ip: "9.9.9.9",
++    ...reqOverrides,
++  } as unknown as Request;
++  const res = Object.assign(new EventEmitter(), {
++    statusCode: status,
++  }) as unknown as Response;
++  const next = vi.fn() as unknown as NextFunction;
++
++  middleware(req, res, next);
++  res.emit("finish");
++  return { lines, next: next as unknown as ReturnType<typeof vi.fn> };
++}
++
++describe("requestLogger", () => {
++  it("always lets the request continue", () => {
++    expect(run({}).next).toHaveBeenCalledTimes(1);
++    expect(run({ enabled: false }).next).toHaveBeenCalledTimes(1);
++  });
++
++  it("writes a short human line in development", () => {
++    const { lines } = run({});
++    expect(lines).toHaveLength(1);
++    expect(lines[0]).toMatch(/^GET \/api\/bookings 200 \d+(\.\d+)?ms$/);
++  });
++
++  it("writes one JSON object per request in production", () => {
++    const { lines } = run(
++      { json: true },
++      { user: { userId: "u1", role: "customer" } },
++      404
++    );
++    const entry = JSON.parse(lines[0]);
++    expect(entry).toMatchObject({
++      method: "GET",
++      path: "/api/bookings",
++      status: 404,
++      ip: "9.9.9.9",
++      userId: "u1",
++    });
++    expect(typeof entry.durationMs).toBe("number");
++    expect(new Date(entry.time).toString()).not.toBe("Invalid Date");
++  });
++
++  it("never logs the query string (it could carry personal data)", () => {
++    const { lines } = run({ json: true });
++    expect(lines[0]).not.toContain("2030-01-01");
++    expect(lines[0]).not.toContain("?");
++  });
++
++  it("stays silent when disabled", () => {
++    expect(run({ enabled: false }).lines).toEqual([]);
++  });
++
++  it("skips health checks so they do not flood the log", () => {
++    expect(run({}, { originalUrl: "/api/health" }).lines).toEqual([]);
++  });
++
++  it("omits userId for anonymous requests", () => {
++    const entry = JSON.parse(run({ json: true }).lines[0]);
++    expect(entry).not.toHaveProperty("userId");
++  });
++});
+-- 
+2.43.0
+
+
+From 1c239db21be49e061da13214ef12239774af6aab Mon Sep 17 00:00:00 2001
+From: t <a@b.c>
+Date: Tue, 24 Nov 2026 02:22:00 +0000
+Subject: [PATCH 2/5] feat(server): production-safe owner seed and password
+ reset script
+
+- no public demo owner in production: SEED_OWNER_EMAIL/PASSWORD are required
+  (>=12 chars, mixed case, digit) and weak/demo passwords are refused
+- seed is idempotent and skips owner creation once an owner exists, so
+  restarts do not need the password in .env
+- reset-owner-password script for a forgotten owner password
+- seed logic moved to src/scripts so the production image can run dist/
+- prisma CLI moved to dependencies (needed by migrate deploy), supertest to dev
+---
+ server/package-lock.json                   | 56 +++++--------
+ server/package.json                        |  7 +-
+ server/prisma/seed.ts                      | 88 +++------------------
+ server/src/lib/owner-credentials.ts        | 79 +++++++++++++++++++
+ server/src/scripts/reset-owner-password.ts | 48 ++++++++++++
+ server/src/scripts/seed.ts                 | 91 ++++++++++++++++++++++
+ server/src/tests/owner-credentials.test.ts | 89 +++++++++++++++++++++
+ 7 files changed, 341 insertions(+), 117 deletions(-)
+ create mode 100644 server/src/lib/owner-credentials.ts
+ create mode 100644 server/src/scripts/reset-owner-password.ts
+ create mode 100644 server/src/scripts/seed.ts
+ create mode 100644 server/src/tests/owner-credentials.test.ts
+
+diff --git a/server/package-lock.json b/server/package-lock.json
+index e59d0ca..249e9d4 100644
+--- a/server/package-lock.json
++++ b/server/package-lock.json
+@@ -15,7 +15,7 @@
+         "express": "^4.21.0",
+         "helmet": "^8.0.0",
+         "jsonwebtoken": "^9.0.2",
+-        "supertest": "^7.3.1",
++        "prisma": "^6.0.0",
+         "zod": "^3.23.8"
+       },
+       "devDependencies": {
+@@ -28,7 +28,7 @@
+         "@types/supertest": "^7.2.1",
+         "eslint": "^9.0.0",
+         "prettier": "^3.3.0",
+-        "prisma": "^6.0.0",
++        "supertest": "^7.3.1",
+         "tsx": "^4.19.0",
+         "typescript": "^5.6.0",
+         "typescript-eslint": "^8.0.0",
+@@ -735,6 +735,7 @@
+       "version": "1.8.0",
+       "resolved": "https://registry.npmjs.org/@noble/hashes/-/hashes-1.8.0.tgz",
+       "integrity": "sha512-jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A==",
++      "dev": true,
+       "license": "MIT",
+       "engines": {
+         "node": "^14.21.3 || >=16"
+@@ -747,6 +748,7 @@
+       "version": "2.3.1",
+       "resolved": "https://registry.npmjs.org/@paralleldrive/cuid2/-/cuid2-2.3.1.tgz",
+       "integrity": "sha512-XO7cAxhnTZl0Yggq6jOgjiOHhbgcO4NqFqwSmQpjK3b6TEE6Uj/jfSk6wzYyemh3+I0sHirKSetjQwn5cZktFw==",
++      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "@noble/hashes": "^1.1.5"
+@@ -778,7 +780,6 @@
+       "version": "6.19.3",
+       "resolved": "https://registry.npmjs.org/@prisma/config/-/config-6.19.3.tgz",
+       "integrity": "sha512-CBPT44BjlQxEt8kiMEauji2WHTDoVBOKl7UlewXmUgBPnr/oPRZC3psci5chJnYmH0ivEIog2OU9PGWoki3DLQ==",
+-      "devOptional": true,
+       "license": "Apache-2.0",
+       "dependencies": {
+         "c12": "3.1.0",
+@@ -791,14 +792,12 @@
+       "version": "6.19.3",
+       "resolved": "https://registry.npmjs.org/@prisma/debug/-/debug-6.19.3.tgz",
+       "integrity": "sha512-ljkJ+SgpXNktLG0Q/n4JGYCkKf0f8oYLyjImS2I8e2q2WCfdRRtWER062ZV/ixaNP2M2VKlWXVJiGzZaUgbKZw==",
+-      "devOptional": true,
+       "license": "Apache-2.0"
+     },
+     "node_modules/@prisma/engines": {
+       "version": "6.19.3",
+       "resolved": "https://registry.npmjs.org/@prisma/engines/-/engines-6.19.3.tgz",
+       "integrity": "sha512-RSYxtlYFl5pJ8ZePgMv0lZ9IzVCOdTPOegrs2qcbAEFrBI1G33h6wyC9kjQvo0DnYEhEVY0X4LsuFHXLKQk88g==",
+-      "devOptional": true,
+       "hasInstallScript": true,
+       "license": "Apache-2.0",
+       "dependencies": {
+@@ -812,14 +811,12 @@
+       "version": "7.1.1-3.c2990dca591cba766e3b7ef5d9e8a84796e47ab7",
+       "resolved": "https://registry.npmjs.org/@prisma/engines-version/-/engines-version-7.1.1-3.c2990dca591cba766e3b7ef5d9e8a84796e47ab7.tgz",
+       "integrity": "sha512-03bgb1VD5gvuumNf+7fVGBzfpJPjmqV423l/WxsWk2cNQ42JD0/SsFBPhN6z8iAvdHs07/7ei77SKu7aZfq8bA==",
+-      "devOptional": true,
+       "license": "Apache-2.0"
+     },
+     "node_modules/@prisma/fetch-engine": {
+       "version": "6.19.3",
+       "resolved": "https://registry.npmjs.org/@prisma/fetch-engine/-/fetch-engine-6.19.3.tgz",
+       "integrity": "sha512-tKtl/qco9Nt7LU5iKhpultD8O4vMCZcU2CHjNTnRrL1QvSUr5W/GcyFPjNL87GtRrwBc7ubXXD9xy4EvLvt8JA==",
+-      "devOptional": true,
+       "license": "Apache-2.0",
+       "dependencies": {
+         "@prisma/debug": "6.19.3",
+@@ -831,7 +828,6 @@
+       "version": "6.19.3",
+       "resolved": "https://registry.npmjs.org/@prisma/get-platform/-/get-platform-6.19.3.tgz",
+       "integrity": "sha512-xFj1VcJ1N3MKooOQAGO0W5tsd0W2QzIvW7DD7c/8H14Zmp4jseeWAITm+w2LLoLrlhoHdPPh0NMZ8mfL6puoHA==",
+-      "devOptional": true,
+       "license": "Apache-2.0",
+       "dependencies": {
+         "@prisma/debug": "6.19.3"
+@@ -1191,7 +1187,6 @@
+       "version": "1.1.0",
+       "resolved": "https://registry.npmjs.org/@standard-schema/spec/-/spec-1.1.0.tgz",
+       "integrity": "sha512-l2aFy5jALhniG5HgqrD6jXLi/rUWrKvqN/qJx6yoJsgKhblVd+iqqU4RCXavm/jPityDo5TCvKMnpjKnOriy0w==",
+-      "devOptional": true,
+       "license": "MIT"
+     },
+     "node_modules/@types/bcrypt": {
+@@ -1924,6 +1919,7 @@
+       "version": "2.0.6",
+       "resolved": "https://registry.npmjs.org/asap/-/asap-2.0.6.tgz",
+       "integrity": "sha512-BSHWgDSAiKs50o2Re8ppvp3seVHXSRM44cdSsT9FfNEUUZLOGWVCsiWaRPWM1Znn+mqZ1OfVZ3z3DWEzSp7hRA==",
++      "dev": true,
+       "license": "MIT"
+     },
+     "node_modules/assertion-error": {
+@@ -1940,6 +1936,7 @@
+       "version": "0.4.0",
+       "resolved": "https://registry.npmjs.org/asynckit/-/asynckit-0.4.0.tgz",
+       "integrity": "sha512-Oei9OH4tRh0YqU3GxhX79dM/mwVgvbZJaSNaRk+bshkj0S5cfHcgYakreBjrHwatXKbz+IoIdYLxrKim2MjW0Q==",
++      "dev": true,
+       "license": "MIT"
+     },
+     "node_modules/balanced-match": {
+@@ -2030,7 +2027,6 @@
+       "version": "3.1.0",
+       "resolved": "https://registry.npmjs.org/c12/-/c12-3.1.0.tgz",
+       "integrity": "sha512-uWoS8OU1MEIsOv8p/5a82c3H31LsWVR5qiyXVfBNOzfffjUWtPnhAb4BYI2uG2HfGmZmFjCtui5XNWaps+iFuw==",
+-      "devOptional": true,
+       "license": "MIT",
+       "dependencies": {
+         "chokidar": "^4.0.3",
+@@ -2152,7 +2148,6 @@
+       "version": "4.0.3",
+       "resolved": "https://registry.npmjs.org/chokidar/-/chokidar-4.0.3.tgz",
+       "integrity": "sha512-Qgzu8kfBvo+cA4962jnP1KkS6Dop5NS6g7R5LFYJr4b8Ub94PPQXUksCw9PvXoeXPRRddRNC5C1JQUR2SMGtnA==",
+-      "devOptional": true,
+       "license": "MIT",
+       "dependencies": {
+         "readdirp": "^4.0.1"
+@@ -2177,7 +2172,6 @@
+       "version": "0.1.6",
+       "resolved": "https://registry.npmjs.org/citty/-/citty-0.1.6.tgz",
+       "integrity": "sha512-tskPPKEs8D2KPafUypv2gxwJP8h/OaJmC82QQGGDQcHvXX43xF2VDACcJVmZ0EuSxkpO9Kc4MlrA3q0+FG58AQ==",
+-      "devOptional": true,
+       "license": "MIT",
+       "dependencies": {
+         "consola": "^3.2.3"
+@@ -2216,6 +2210,7 @@
+       "version": "1.0.8",
+       "resolved": "https://registry.npmjs.org/combined-stream/-/combined-stream-1.0.8.tgz",
+       "integrity": "sha512-FQN4MRfuJeHf7cBbBMJFXhKSDq+2kAArBlmRBvcvFE5BB1HZKXtSFASDhdlz9zOYwxh8lDdnvmMOe/+5cdoEdg==",
++      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "delayed-stream": "~1.0.0"
+@@ -2228,6 +2223,7 @@
+       "version": "1.3.1",
+       "resolved": "https://registry.npmjs.org/component-emitter/-/component-emitter-1.3.1.tgz",
+       "integrity": "sha512-T0+barUSQRTUQASh8bx02dl+DhF54GtIDY13Y3m9oWTklKbb3Wv974meRpeZ3lp1JpLVECWWNHC4vaG2XHXouQ==",
++      "dev": true,
+       "license": "MIT",
+       "funding": {
+         "url": "https://github.com/sponsors/sindresorhus"
+@@ -2243,14 +2239,12 @@
+       "version": "0.2.4",
+       "resolved": "https://registry.npmjs.org/confbox/-/confbox-0.2.4.tgz",
+       "integrity": "sha512-ysOGlgTFbN2/Y6Cg3Iye8YKulHw+R2fNXHrgSmXISQdMnomY6eNDprVdW9R5xBguEqI954+S6709UyiO7B+6OQ==",
+-      "devOptional": true,
+       "license": "MIT"
+     },
+     "node_modules/consola": {
+       "version": "3.4.2",
+       "resolved": "https://registry.npmjs.org/consola/-/consola-3.4.2.tgz",
+       "integrity": "sha512-5IKcdX0nnYavi6G7TtOhwkYzyjfJlatbjMjuLSfE2kYT5pMDOilZ4OvMhi637CcDICTmz3wARPoyhqyX1Y+XvA==",
+-      "devOptional": true,
+       "license": "MIT",
+       "engines": {
+         "node": "^14.18.0 || >=16.10.0"
+@@ -2302,6 +2296,7 @@
+       "version": "2.1.4",
+       "resolved": "https://registry.npmjs.org/cookiejar/-/cookiejar-2.1.4.tgz",
+       "integrity": "sha512-LDx6oHrK+PhzLKJU9j5S7/Y3jM/mUHvD/DeI1WQmJn652iPC5Y4TBzC9l+5OMOXlyTTA+SmVUPm0HQUwpD5Jqw==",
++      "dev": true,
+       "license": "MIT"
+     },
+     "node_modules/cors": {
+@@ -2374,7 +2369,6 @@
+       "version": "7.1.5",
+       "resolved": "https://registry.npmjs.org/deepmerge-ts/-/deepmerge-ts-7.1.5.tgz",
+       "integrity": "sha512-HOJkrhaYsweh+W+e74Yn7YStZOilkoPb6fycpwNLKzSPtruFs48nYis0zy5yJz1+ktUhHxoRDJ27RQAWLIJVJw==",
+-      "devOptional": true,
+       "license": "BSD-3-Clause",
+       "engines": {
+         "node": ">=16.0.0"
+@@ -2384,13 +2378,13 @@
+       "version": "6.1.7",
+       "resolved": "https://registry.npmjs.org/defu/-/defu-6.1.7.tgz",
+       "integrity": "sha512-7z22QmUWiQ/2d0KkdYmANbRUVABpZ9SNYyH5vx6PZ+nE5bcC0l7uFvEfHlyld/HcGBFTL536ClDt3DEcSlEJAQ==",
+-      "devOptional": true,
+       "license": "MIT"
+     },
+     "node_modules/delayed-stream": {
+       "version": "1.0.0",
+       "resolved": "https://registry.npmjs.org/delayed-stream/-/delayed-stream-1.0.0.tgz",
+       "integrity": "sha512-ZySD7Nf91aLB0RxL4KGrKHBXl7Eds1DAmEdcoVawXnLD7SDhpNgtuII2aAkg7a7QS41jxPSZ17p4VdGnMHk3MQ==",
++      "dev": true,
+       "license": "MIT",
+       "engines": {
+         "node": ">=0.4.0"
+@@ -2415,7 +2409,6 @@
+       "version": "2.0.5",
+       "resolved": "https://registry.npmjs.org/destr/-/destr-2.0.5.tgz",
+       "integrity": "sha512-ugFTXCtDZunbzasqBxrK93Ik/DRYsO6S/fedkWEMKqt04xZ4csmnmwGDBAb07QWNaGMAmnTIemsYZCksjATwsA==",
+-      "devOptional": true,
+       "license": "MIT"
+     },
+     "node_modules/destroy": {
+@@ -2441,6 +2434,7 @@
+       "version": "1.0.4",
+       "resolved": "https://registry.npmjs.org/dezalgo/-/dezalgo-1.0.4.tgz",
+       "integrity": "sha512-rXSP0bf+5n0Qonsb+SVVfNfIsimO4HEtmnIpPHY8Q1UCzKlQrDMfdobr8nJOOsRgWCyMRqeSBQzmWUMq7zvVig==",
++      "dev": true,
+       "license": "ISC",
+       "dependencies": {
+         "asap": "^2.0.0",
+@@ -2492,7 +2486,6 @@
+       "version": "3.21.0",
+       "resolved": "https://registry.npmjs.org/effect/-/effect-3.21.0.tgz",
+       "integrity": "sha512-PPN80qRokCd1f015IANNhrwOnLO7GrrMQfk4/lnZRE/8j7UPWrNNjPV0uBrZutI/nHzernbW+J0hdqQysHiSnQ==",
+-      "devOptional": true,
+       "license": "MIT",
+       "dependencies": {
+         "@standard-schema/spec": "^1.0.0",
+@@ -2509,7 +2502,6 @@
+       "version": "2.0.0",
+       "resolved": "https://registry.npmjs.org/empathic/-/empathic-2.0.0.tgz",
+       "integrity": "sha512-i6UzDscO/XfAcNYD75CfICkmfLedpyPDdozrLMmQc5ORaQcdMoc21OnlEylMIqI7U8eniKrPMxxtj8k0vhmJhA==",
+-      "devOptional": true,
+       "license": "MIT",
+       "engines": {
+         "node": ">=14"
+@@ -2565,6 +2557,7 @@
+       "version": "2.1.0",
+       "resolved": "https://registry.npmjs.org/es-set-tostringtag/-/es-set-tostringtag-2.1.0.tgz",
+       "integrity": "sha512-j6vWzfrGVfyXxge+O0x5sh6cvxAog0a/4Rdd2K36zCMV5eJ+/+tOAngRO8cODMNWbVRdVlmGZQL2YS3yR8bIUA==",
++      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "es-errors": "^1.3.0",
+@@ -2886,14 +2879,12 @@
+       "version": "1.1.1",
+       "resolved": "https://registry.npmjs.org/exsolve/-/exsolve-1.1.1.tgz",
+       "integrity": "sha512-9U/jZUgjnSGyntRr6y5Muu1MJcwFl6kPu7k8qLF0IMNfLqvw0NZ4nnVDq0RVoZ0RvCyumib4Ez3KYrVfilrw+g==",
+-      "devOptional": true,
+       "license": "MIT"
+     },
+     "node_modules/fast-check": {
+       "version": "3.23.2",
+       "resolved": "https://registry.npmjs.org/fast-check/-/fast-check-3.23.2.tgz",
+       "integrity": "sha512-h5+1OzzfCC3Ef7VbtKdcv7zsstUQwUDlYpUTvjeUsJAssPgLn7QzbboPtL5ro04Mq0rPOsMzl7q5hIbRs2wD1A==",
+-      "devOptional": true,
+       "funding": [
+         {
+           "type": "individual",
+@@ -2937,6 +2928,7 @@
+       "version": "2.1.1",
+       "resolved": "https://registry.npmjs.org/fast-safe-stringify/-/fast-safe-stringify-2.1.1.tgz",
+       "integrity": "sha512-W+KJc2dmILlPplD/H4K9l9LcAHAfPtP6BY84uVLXQ6Evcz9Lcg33Y2z1IVblT6xdY54PXYVHEv+0Wpq8Io6zkA==",
++      "dev": true,
+       "license": "MIT"
+     },
+     "node_modules/fdir": {
+@@ -3045,6 +3037,7 @@
+       "version": "4.0.6",
+       "resolved": "https://registry.npmjs.org/form-data/-/form-data-4.0.6.tgz",
+       "integrity": "sha512-vKatAh4SlVfgbv+YtmhiRjhEMJsYpsG1Y2rMQtR+SVSbytsSD1YGzDIcrAJmdFec88u/+VoGmxnl+80gL1tRCQ==",
++      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "asynckit": "^0.4.0",
+@@ -3061,6 +3054,7 @@
+       "version": "3.5.4",
+       "resolved": "https://registry.npmjs.org/formidable/-/formidable-3.5.4.tgz",
+       "integrity": "sha512-YikH+7CUTOtP44ZTnUhR7Ic2UASBPOqmaRkRKxRbywPTe5VxF7RRCck4af9wutiZ/QKM5nME9Bie2fFaPz5Gug==",
++      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "@paralleldrive/cuid2": "^2.2.2",
+@@ -3208,7 +3202,6 @@
+       "version": "2.0.0",
+       "resolved": "https://registry.npmjs.org/giget/-/giget-2.0.0.tgz",
+       "integrity": "sha512-L5bGsVkxJbJgdnwyuheIunkGatUF/zssUoxxjACCseZYAVbaqdh9Tsmmlkl8vYan09H7sbvKt4pS8GqKLBrEzA==",
+-      "devOptional": true,
+       "license": "MIT",
+       "dependencies": {
+         "citty": "^0.1.6",
+@@ -3307,6 +3300,7 @@
+       "version": "1.0.2",
+       "resolved": "https://registry.npmjs.org/has-tostringtag/-/has-tostringtag-1.0.2.tgz",
+       "integrity": "sha512-NqADB8VjPFLM2V0VvHUewwwsw0ZWBaIdgo+ieHtK3hasLz4qeCRjYcqfB6AQrBggRKppKF8L52/VqdVsO47Dlw==",
++      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "has-symbols": "^1.0.3"
+@@ -3499,7 +3493,6 @@
+       "version": "2.7.0",
+       "resolved": "https://registry.npmjs.org/jiti/-/jiti-2.7.0.tgz",
+       "integrity": "sha512-AC/7JofJvZGrrneWNaEnJeOLUx+JlGt7tNa0wZiRPT4MY1wmfKjt2+6O2p2uz2+skll8OZZmJMNqeke7kKbNgQ==",
+-      "devOptional": true,
+       "license": "MIT",
+       "bin": {
+         "jiti": "lib/jiti-cli.mjs"
+@@ -3920,7 +3913,6 @@
+       "version": "1.6.7",
+       "resolved": "https://registry.npmjs.org/node-fetch-native/-/node-fetch-native-1.6.7.tgz",
+       "integrity": "sha512-g9yhqoedzIUm0nTnTqAQvueMPVOuIY16bqgAJJC8XOOubYFNwz6IER9qs0Gq2Xd0+CecCKFjtdDTMA4u4xG06Q==",
+-      "devOptional": true,
+       "license": "MIT"
+     },
+     "node_modules/nopt": {
+@@ -3955,7 +3947,6 @@
+       "version": "0.6.10",
+       "resolved": "https://registry.npmjs.org/nypm/-/nypm-0.6.10.tgz",
+       "integrity": "sha512-W72Hrj1petq+b3Hk2aAC+9zswetlIFTnDW4s5djseZh2nYqBbyQLOtj472HwcbcWykPBUW1WpWpjOd4nK6gMRw==",
+-      "devOptional": true,
+       "license": "MIT",
+       "dependencies": {
+         "citty": "^0.2.2",
+@@ -3973,7 +3964,6 @@
+       "version": "0.2.2",
+       "resolved": "https://registry.npmjs.org/citty/-/citty-0.2.2.tgz",
+       "integrity": "sha512-+6vJA3L98yv+IdfKGZHBNiGW5KHn22e/JwID0Strsz8h4S/csAu/OuICwxrg44k5MRiZHWIo8XXuJgQTriRP4w==",
+-      "devOptional": true,
+       "license": "MIT"
+     },
+     "node_modules/object-assign": {
+@@ -4001,7 +3991,6 @@
+       "version": "2.0.12",
+       "resolved": "https://registry.npmjs.org/ohash/-/ohash-2.0.12.tgz",
+       "integrity": "sha512-65S/5gk9YSsaRjcyf7Nfa6h/d3E8/1gslpXfI4W7Dxn/oap8IKRuNT5VXkLQ1YFKIEg4apRY4Pj6aiwFzrDdmw==",
+-      "devOptional": true,
+       "license": "MIT"
+     },
+     "node_modules/on-finished": {
+@@ -4136,7 +4125,6 @@
+       "version": "2.0.3",
+       "resolved": "https://registry.npmjs.org/pathe/-/pathe-2.0.3.tgz",
+       "integrity": "sha512-WUjGcAqP1gQacoQe+OBJsFA7Ld4DyXuUIjZ5cc75cLHvJ7dtNsTugphxIADwspS+AraAUePCKrSVtPLFj/F88w==",
+-      "devOptional": true,
+       "license": "MIT"
+     },
+     "node_modules/pathval": {
+@@ -4153,7 +4141,6 @@
+       "version": "1.0.0",
+       "resolved": "https://registry.npmjs.org/perfect-debounce/-/perfect-debounce-1.0.0.tgz",
+       "integrity": "sha512-xCy9V055GLEqoFaHoC1SoLIaLmWctgCUaBaWxDZ7/Zx4CTyX7cJQLJOok/orfjZAh9kEYpjJa4d0KcJmCbctZA==",
+-      "devOptional": true,
+       "license": "MIT"
+     },
+     "node_modules/picocolors": {
+@@ -4180,7 +4167,6 @@
+       "version": "2.3.3",
+       "resolved": "https://registry.npmjs.org/pkg-types/-/pkg-types-2.3.3.tgz",
+       "integrity": "sha512-j/lCFdcppV0JxWpCEITdbDltBxPP6cHT+yNJ6Go2OgoSA9518X847X9z0p6LtA4Nc16+eQzCZjRrWanTGvHJ5w==",
+-      "devOptional": true,
+       "license": "MIT",
+       "dependencies": {
+         "confbox": "^0.3.1",
+@@ -4192,7 +4178,6 @@
+       "version": "0.3.1",
+       "resolved": "https://registry.npmjs.org/confbox/-/confbox-0.3.1.tgz",
+       "integrity": "sha512-cKUSoKa8YxFZZSmraVi7onONx3amu77ngK3kGpsYHDH7drPwCRkQE1RYMPlLRrMtnciRj274XNRxcHxnKmDSnA==",
+-      "devOptional": true,
+       "license": "MIT"
+     },
+     "node_modules/postcss": {
+@@ -4254,7 +4239,6 @@
+       "version": "6.19.3",
+       "resolved": "https://registry.npmjs.org/prisma/-/prisma-6.19.3.tgz",
+       "integrity": "sha512-++ZJ0ijLrDJF6hNB4t4uxg2br3fC4H9Yc9tcbjr2fcNFP3rh/SBNrAgjhsqBU4Ght8JPrVofG/ZkXfnSfnYsFg==",
+-      "devOptional": true,
+       "hasInstallScript": true,
+       "license": "Apache-2.0",
+       "dependencies": {
+@@ -4307,7 +4291,6 @@
+       "version": "6.1.0",
+       "resolved": "https://registry.npmjs.org/pure-rand/-/pure-rand-6.1.0.tgz",
+       "integrity": "sha512-bVWawvoZoBYpp6yIoQtQXHZjmz35RSVHnUOTefl8Vcjr8snTPY1wnpSPMWekcFwbxI6gtmT7rSYPFvz71ldiOA==",
+-      "devOptional": true,
+       "funding": [
+         {
+           "type": "individual",
+@@ -4364,7 +4347,6 @@
+       "version": "2.1.2",
+       "resolved": "https://registry.npmjs.org/rc9/-/rc9-2.1.2.tgz",
+       "integrity": "sha512-btXCnMmRIBINM2LDZoEmOogIZU7Qe7zn4BpomSKZ/ykbLObuBdvG+mFq11DL6fjH1DRwHhrlgtYWG96bJiC7Cg==",
+-      "devOptional": true,
+       "license": "MIT",
+       "dependencies": {
+         "defu": "^6.1.4",
+@@ -4389,7 +4371,6 @@
+       "version": "4.1.2",
+       "resolved": "https://registry.npmjs.org/readdirp/-/readdirp-4.1.2.tgz",
+       "integrity": "sha512-GDhwkLfywWL2s6vEjyhri+eXmfH6j1L7JE27WhqLeYzoh/A3DBaYGEj2H/HFZCn/kMfim73FXxEJTw06WtxQwg==",
+-      "devOptional": true,
+       "license": "MIT",
+       "engines": {
+         "node": ">= 14.18.0"
+@@ -4768,6 +4749,7 @@
+       "version": "10.4.1",
+       "resolved": "https://registry.npmjs.org/superagent/-/superagent-10.4.1.tgz",
+       "integrity": "sha512-PVMkMrhKrSTtFhUU8jiWuGh/gyRMKiyCTCmm0+qVzRNxlfntmRKJkDhlEXN62x3HIb33sQ4kmL8lcSdccWAchQ==",
++      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "component-emitter": "^1.3.1",
+@@ -4788,6 +4770,7 @@
+       "version": "2.6.0",
+       "resolved": "https://registry.npmjs.org/mime/-/mime-2.6.0.tgz",
+       "integrity": "sha512-USPkMeET31rOMiarsBNIHZKLGgvKc/LrjofAnBlOttf5ajRvqiRA8QsenbcooctK6d6Ts6aqZXBA+XbkKthiQg==",
++      "dev": true,
+       "license": "MIT",
+       "bin": {
+         "mime": "cli.js"
+@@ -4800,6 +4783,7 @@
+       "version": "7.3.1",
+       "resolved": "https://registry.npmjs.org/supertest/-/supertest-7.3.1.tgz",
+       "integrity": "sha512-vNaNCFoCR/edDbErQZp5KLNT8R4dSPHX7rlDLoE8hWLAm/878j6ShMbe8HK/E6RwwuhlSXVelXAIg9AxR5WWPw==",
++      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "cookie-signature": "^1.2.2",
+@@ -4814,6 +4798,7 @@
+       "version": "1.2.2",
+       "resolved": "https://registry.npmjs.org/cookie-signature/-/cookie-signature-1.2.2.tgz",
+       "integrity": "sha512-D76uU73ulSXrD1UXF4KE2TMxVVwhsnCgfAyTg9k8P6KGZjlXKrOLe4dJQKI3Bxi5wjesZoFXJWElNWBjPZMbhg==",
++      "dev": true,
+       "license": "MIT",
+       "engines": {
+         "node": ">=6.6.0"
+@@ -4861,7 +4846,6 @@
+       "version": "1.3.1",
+       "resolved": "https://registry.npmjs.org/tinyexec/-/tinyexec-1.3.1.tgz",
+       "integrity": "sha512-GCvB3aoys96IuDFBMcTB46JOR6mdMtAToqwiW8JlWhsoh1mhHi/xn9ss/Dg7N555GiJyEt2qzoG/NHCwM6h1EA==",
+-      "devOptional": true,
+       "license": "MIT",
+       "engines": {
+         "node": ">=18"
+diff --git a/server/package.json b/server/package.json
+index 6a0e9df..d7ea24d 100644
+--- a/server/package.json
++++ b/server/package.json
+@@ -15,7 +15,8 @@
+     "db:push": "prisma db push",
+     "db:seed": "tsx prisma/seed.ts",
+     "db:studio": "prisma studio",
+-    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json"
++    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
++    "owner:reset-password": "node dist/scripts/reset-owner-password.js"
+   },
+   "dependencies": {
+     "@prisma/client": "^6.0.0",
+@@ -25,7 +26,7 @@
+     "express": "^4.21.0",
+     "helmet": "^8.0.0",
+     "jsonwebtoken": "^9.0.2",
+-    "supertest": "^7.3.1",
++    "prisma": "^6.0.0",
+     "zod": "^3.23.8"
+   },
+   "prisma": {
+@@ -41,7 +42,7 @@
+     "@types/supertest": "^7.2.1",
+     "eslint": "^9.0.0",
+     "prettier": "^3.3.0",
+-    "prisma": "^6.0.0",
++    "supertest": "^7.3.1",
+     "tsx": "^4.19.0",
+     "typescript": "^5.6.0",
+     "typescript-eslint": "^8.0.0",
+diff --git a/server/prisma/seed.ts b/server/prisma/seed.ts
+index 543b7fe..6b7421e 100644
+--- a/server/prisma/seed.ts
++++ b/server/prisma/seed.ts
+@@ -1,79 +1,11 @@
+-import { PrismaClient } from "@prisma/client";
+-import bcrypt from "bcrypt";
+-
+-const prisma = new PrismaClient();
+-
+-async function main() {
+-  console.log("🌱 Seeding database...");
+-
+-  // ─── Seed 6 zones ─────────────────────────────────
+-  // Sân 7 số 1: [A1 | A2 | A3]
+-  // Sân 7 số 2: [B1 | B2 | B3]
+-
+-  const zones = [
+-    { name: "A1", surface: "A" },
+-    { name: "A2", surface: "A" },
+-    { name: "A3", surface: "A" },
+-    { name: "B1", surface: "B" },
+-    { name: "B2", surface: "B" },
+-    { name: "B3", surface: "B" },
+-  ];
+-
+-  for (const zone of zones) {
+-    await prisma.zone.upsert({
+-      where: { name: zone.name },
+-      update: {},
+-      create: zone,
+-    });
+-  }
+-  console.log("✅ 6 zones created (A1-A3, B1-B3)");
+-
+-  // ─── Seed default settings ───────────────────────
+-
+-  const settings = [
+-    { key: "opening_hour", value: "05:00" },
+-    { key: "closing_hour", value: "23:00" },
+-    { key: "time_step_minutes", value: "15" },
+-    { key: "allowed_durations", value: JSON.stringify([60, 90]) },
+-    { key: "price_5", value: "200000" },
+-    { key: "price_7", value: "500000" },
+-    { key: "hold_timeout_minutes", value: "15" },
+-    { key: "cancel_before_hours", value: "24" },
+-    { key: "deposit_percent", value: "30" },
+-  ];
+-
+-  for (const setting of settings) {
+-    await prisma.setting.upsert({
+-      where: { key: setting.key },
+-      update: {},
+-      create: setting,
+-    });
+-  }
+-  console.log("✅ Default settings created");
+-
+-  // ─── Tài khoản demo ───────────────────────────────
+-  const ownerPasswordHash = await bcrypt.hash("OwnerPass123", 12);
+-  await prisma.user.upsert({
+-    where: { email: "owner@sanbong.vn" },
+-    update: {},
+-    create: {
+-      email: "owner@sanbong.vn",
+-      passwordHash: ownerPasswordHash,
+-      name: "Chủ sân demo",
+-      role: "owner",
+-      phone: "0900000001",
+-    },
+-  });
+-  console.log("✅ Demo owner: owner@sanbong.vn / OwnerPass123");
+-
+-  console.log("🎉 Seeding complete!");
+-}
+-
+-main()
+-  .catch((e) => {
+-    console.error("❌ Seed error:", e);
+-    process.exit(1);
++// Dev: `npm run db:seed` (hoặc `prisma db seed`). Logic nằm ở src/scripts/seed.ts
++// để image production chạy được bản đã biên dịch (dist/scripts/seed.js).
++import prisma from "../src/lib/prisma.js";
++import { runSeed } from "../src/scripts/seed.js";
++
++runSeed()
++  .catch((error) => {
++    console.error("❌ Seed error:", error instanceof Error ? error.message : error);
++    process.exitCode = 1;
+   })
+-  .finally(async () => {
+-    await prisma.$disconnect();
+-  });
++  .finally(() => prisma.$disconnect());
+diff --git a/server/src/lib/owner-credentials.ts b/server/src/lib/owner-credentials.ts
+new file mode 100644
+index 0000000..d7aa07c
+--- /dev/null
++++ b/server/src/lib/owner-credentials.ts
+@@ -0,0 +1,79 @@
++/**
++ * Tài khoản chủ sân khi seed và đổi mật khẩu.
++ * Dev: có tài khoản demo cho tiện. Production: bắt buộc đặt mật khẩu mạnh riêng,
++ * không bao giờ dùng mật khẩu công khai trong README.
++ */
++
++export interface OwnerCredentials {
++  email: string;
++  password: string;
++  name: string;
++  phone: string | null;
++  isDemo: boolean;
++}
++
++const DEMO = {
++  email: "owner@sanbong.vn",
++  password: "OwnerPass123",
++  name: "Chủ sân demo",
++  phone: "0900000001",
++} as const;
++
++const MIN_OWNER_PASSWORD_LENGTH = 12;
++const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
++
++/** Mật khẩu chủ sân: ≥ 12 ký tự, có chữ hoa, chữ thường và số. Trả về danh sách lỗi (rỗng nếu hợp lệ). */
++export function checkOwnerPassword(password: string): string[] {
++  const problems: string[] = [];
++  if (password.length < MIN_OWNER_PASSWORD_LENGTH) {
++    problems.push(`phải dài ít nhất ${MIN_OWNER_PASSWORD_LENGTH} ký tự`);
++  }
++  if (!/[a-z]/.test(password)) problems.push("phải có chữ thường");
++  if (!/[A-Z]/.test(password)) problems.push("phải có chữ hoa");
++  if (!/\d/.test(password)) problems.push("phải có chữ số");
++  if (password === DEMO.password) problems.push("không được dùng mật khẩu demo");
++  return problems;
++}
++
++export class OwnerCredentialsError extends Error {
++  constructor(message: string) {
++    super(message);
++    this.name = "OwnerCredentialsError";
++  }
++}
++
++export function resolveOwnerCredentials(
++  source: NodeJS.ProcessEnv = process.env
++): OwnerCredentials {
++  const isProduction = source.NODE_ENV === "production";
++  const email = source.SEED_OWNER_EMAIL?.trim() || (isProduction ? "" : DEMO.email);
++  const password = source.SEED_OWNER_PASSWORD ?? (isProduction ? "" : DEMO.password);
++
++  if (isProduction) {
++    if (!email) {
++      throw new OwnerCredentialsError("Production: cần đặt SEED_OWNER_EMAIL");
++    }
++    if (!password) {
++      throw new OwnerCredentialsError(
++        "Production: cần đặt SEED_OWNER_PASSWORD (mật khẩu chủ sân)"
++      );
++    }
++    const problems = checkOwnerPassword(password);
++    if (problems.length > 0) {
++      throw new OwnerCredentialsError(`SEED_OWNER_PASSWORD yếu: ${problems.join(", ")}`);
++    }
++  }
++
++  if (!EMAIL.test(email)) {
++    throw new OwnerCredentialsError(`SEED_OWNER_EMAIL không hợp lệ: "${email}"`);
++  }
++
++  const isDemo = email === DEMO.email && password === DEMO.password;
++  return {
++    email,
++    password,
++    name: source.SEED_OWNER_NAME?.trim() || (isDemo ? DEMO.name : "Chủ sân"),
++    phone: source.SEED_OWNER_PHONE?.trim() || (isDemo ? DEMO.phone : null),
++    isDemo,
++  };
++}
+diff --git a/server/src/scripts/reset-owner-password.ts b/server/src/scripts/reset-owner-password.ts
+new file mode 100644
+index 0000000..c5b3362
+--- /dev/null
++++ b/server/src/scripts/reset-owner-password.ts
+@@ -0,0 +1,48 @@
++import bcrypt from "bcrypt";
++import prisma from "../lib/prisma.js";
++import { checkOwnerPassword } from "../lib/owner-credentials.js";
++
++/**
++ * Đặt lại mật khẩu cho một tài khoản chủ sân (khi quên mật khẩu).
++ *
++ *   docker compose -f docker-compose.prod.yml exec -e NEW_OWNER_PASSWORD='MatKhauMoi123456' \
++ *     server node dist/scripts/reset-owner-password.js owner@example.com
++ *
++ * Mật khẩu lấy từ biến môi trường để không nằm trong lịch sử lệnh.
++ */
++export async function resetOwnerPassword(email: string, newPassword: string) {
++  const problems = checkOwnerPassword(newPassword);
++  if (problems.length > 0) {
++    throw new Error(`Mật khẩu mới yếu: ${problems.join(", ")}`);
++  }
++
++  const user = await prisma.user.findUnique({ where: { email } });
++  if (!user || user.role !== "owner") {
++    throw new Error(`Không tìm thấy tài khoản chủ sân với email ${email}`);
++  }
++
++  await prisma.user.update({
++    where: { id: user.id },
++    data: { passwordHash: await bcrypt.hash(newPassword, 12) },
++  });
++}
++
++if (require.main === module) {
++  const email = process.argv[2];
++  const password = process.env.NEW_OWNER_PASSWORD;
++
++  if (!email || !password) {
++    console.error(
++      "Cách dùng: NEW_OWNER_PASSWORD=... node dist/scripts/reset-owner-password.js <email>"
++    );
++    process.exit(1);
++  }
++
++  resetOwnerPassword(email, password)
++    .then(() => console.log(`✅ Đã đặt lại mật khẩu cho ${email}`))
++    .catch((error) => {
++      console.error("❌", error instanceof Error ? error.message : error);
++      process.exitCode = 1;
++    })
++    .finally(() => prisma.$disconnect());
++}
+diff --git a/server/src/scripts/seed.ts b/server/src/scripts/seed.ts
+new file mode 100644
+index 0000000..fb17e5e
+--- /dev/null
++++ b/server/src/scripts/seed.ts
+@@ -0,0 +1,91 @@
++import bcrypt from "bcrypt";
++import prisma from "../lib/prisma.js";
++import { resolveOwnerCredentials } from "../lib/owner-credentials.js";
++
++/**
++ * Nạp dữ liệu nền: 6 vùng sân, cấu hình mặc định, tài khoản chủ sân.
++ * An toàn để chạy lặp lại (mỗi lần khởi động container): chỉ TẠO nếu chưa có,
++ * không ghi đè giá/cấu hình hay mật khẩu mà chủ sân đã đổi.
++ *
++ * Production: bắt buộc SEED_OWNER_EMAIL và SEED_OWNER_PASSWORD (mạnh), không có tài khoản demo.
++ */
++export async function runSeed() {
++  console.log("🌱 Seeding database...");
++
++  // Sân 7 số 1: [A1 | A2 | A3]   Sân 7 số 2: [B1 | B2 | B3]
++  const zones = [
++    { name: "A1", surface: "A" },
++    { name: "A2", surface: "A" },
++    { name: "A3", surface: "A" },
++    { name: "B1", surface: "B" },
++    { name: "B2", surface: "B" },
++    { name: "B3", surface: "B" },
++  ];
++  for (const zone of zones) {
++    await prisma.zone.upsert({ where: { name: zone.name }, update: {}, create: zone });
++  }
++  console.log("✅ 6 zones ready (A1-A3, B1-B3)");
++
++  const settings = [
++    { key: "opening_hour", value: "05:00" },
++    { key: "closing_hour", value: "23:00" },
++    { key: "time_step_minutes", value: "15" },
++    { key: "allowed_durations", value: JSON.stringify([60, 90]) },
++    { key: "price_5", value: "200000" },
++    { key: "price_7", value: "500000" },
++    { key: "hold_timeout_minutes", value: "15" },
++    { key: "cancel_before_hours", value: "24" },
++    { key: "deposit_percent", value: "30" },
++  ];
++  for (const setting of settings) {
++    await prisma.setting.upsert({
++      where: { key: setting.key },
++      update: {},
++      create: setting,
++    });
++  }
++  console.log("✅ Default settings ready");
++
++  // Đã có chủ sân và không yêu cầu tạo thêm: bỏ qua, để container khởi động lại
++  // sau lần đầu mà không cần giữ SEED_OWNER_PASSWORD trong .env
++  const ownerCount = await prisma.user.count({ where: { role: "owner" } });
++  if (ownerCount > 0 && !process.env.SEED_OWNER_EMAIL) {
++    console.log("✅ Owner account already exists");
++    console.log("🎉 Seeding complete!");
++    return;
++  }
++
++  const owner = resolveOwnerCredentials();
++  const existing = await prisma.user.findUnique({ where: { email: owner.email } });
++  if (existing) {
++    console.log(`✅ Owner ${owner.email} already exists (password unchanged)`);
++  } else {
++    await prisma.user.create({
++      data: {
++        email: owner.email,
++        passwordHash: await bcrypt.hash(owner.password, 12),
++        name: owner.name,
++        role: "owner",
++        phone: owner.phone,
++      },
++    });
++    // Không bao giờ in mật khẩu thật; chỉ in tài khoản demo ở môi trường dev
++    console.log(
++      owner.isDemo
++        ? `✅ Demo owner created: ${owner.email} / ${owner.password}`
++        : `✅ Owner created: ${owner.email}`
++    );
++  }
++
++  console.log("🎉 Seeding complete!");
++}
++
++// Chạy trực tiếp: node dist/scripts/seed.js
++if (require.main === module) {
++  runSeed()
++    .catch((error) => {
++      console.error("❌ Seed error:", error instanceof Error ? error.message : error);
++      process.exitCode = 1;
++    })
++    .finally(() => prisma.$disconnect());
++}
+diff --git a/server/src/tests/owner-credentials.test.ts b/server/src/tests/owner-credentials.test.ts
+new file mode 100644
+index 0000000..8bb06ba
+--- /dev/null
++++ b/server/src/tests/owner-credentials.test.ts
+@@ -0,0 +1,89 @@
++import { describe, expect, it } from "vitest";
++import {
++  checkOwnerPassword,
++  OwnerCredentialsError,
++  resolveOwnerCredentials,
++} from "../lib/owner-credentials.js";
++
++describe("checkOwnerPassword", () => {
++  it("accepts a long mixed password", () => {
++    expect(checkOwnerPassword("SanBong2026Secure")).toEqual([]);
++  });
++
++  it.each([
++    ["too short", "Ab1cdefg", "ít nhất 12"],
++    ["no lowercase", "ABCDEFGHIJKL1234", "chữ thường"],
++    ["no uppercase", "abcdefghijkl1234", "chữ hoa"],
++    ["no digit", "AbcdefghijklMnop", "chữ số"],
++    ["the public demo password", "OwnerPass123", "mật khẩu demo"],
++  ])("rejects %s", (_name, password, expected) => {
++    expect(checkOwnerPassword(password).join(" ")).toContain(expected);
++  });
++});
++
++describe("resolveOwnerCredentials", () => {
++  it("falls back to the demo owner in development", () => {
++    expect(resolveOwnerCredentials({ NODE_ENV: "development" })).toMatchObject({
++      email: "owner@sanbong.vn",
++      password: "OwnerPass123",
++      isDemo: true,
++    });
++  });
++
++  it("lets development override the demo owner", () => {
++    const owner = resolveOwnerCredentials({
++      SEED_OWNER_EMAIL: "me@example.com",
++      SEED_OWNER_PASSWORD: "x",
++    });
++    expect(owner).toMatchObject({ email: "me@example.com", isDemo: false });
++  });
++
++  it("never creates the public demo owner in production", () => {
++    expect(() => resolveOwnerCredentials({ NODE_ENV: "production" })).toThrow(
++      OwnerCredentialsError
++    );
++    expect(() =>
++      resolveOwnerCredentials({ NODE_ENV: "production", SEED_OWNER_EMAIL: "a@b.vn" })
++    ).toThrow(/SEED_OWNER_PASSWORD/);
++    expect(() =>
++      resolveOwnerCredentials({
++        NODE_ENV: "production",
++        SEED_OWNER_EMAIL: "owner@sanbong.vn",
++        SEED_OWNER_PASSWORD: "OwnerPass123",
++      })
++    ).toThrow(/yếu/);
++  });
++
++  it("requires a strong password and a real email in production", () => {
++    expect(() =>
++      resolveOwnerCredentials({
++        NODE_ENV: "production",
++        SEED_OWNER_EMAIL: "a@b.vn",
++        SEED_OWNER_PASSWORD: "short1A",
++      })
++    ).toThrow(/yếu/);
++    expect(() =>
++      resolveOwnerCredentials({
++        NODE_ENV: "production",
++        SEED_OWNER_EMAIL: "not-an-email",
++        SEED_OWNER_PASSWORD: "SanBong2026Secure",
++      })
++    ).toThrow(/không hợp lệ/);
++  });
++
++  it("accepts a proper production owner", () => {
++    const owner = resolveOwnerCredentials({
++      NODE_ENV: "production",
++      SEED_OWNER_EMAIL: "chu.san@example.com",
++      SEED_OWNER_PASSWORD: "SanBong2026Secure",
++      SEED_OWNER_NAME: "Anh Tài",
++    });
++    expect(owner).toEqual({
++      email: "chu.san@example.com",
++      password: "SanBong2026Secure",
++      name: "Anh Tài",
++      phone: null,
++      isDemo: false,
++    });
++  });
++});
+-- 
+2.43.0
+
+
+From 473e7feddf444d093c11228380a3459398b4cfb2 Mon Sep 17 00:00:00 2001
+From: t <a@b.c>
+Date: Tue, 24 Nov 2026 02:22:00 +0000
+Subject: [PATCH 3/5] feat(deploy): production Docker images, Caddy HTTPS,
+ backup/restore and smoke test
+
+- fix server Dockerfile: Prisma Client is generated in the production
+  node_modules (it was missing from the runner image), non-root user,
+  healthcheck, entrypoint runs migrate -> idempotent seed -> server
+- web image: client build served by Caddy (automatic HTTPS, /api proxy, SPA
+  fallback, cache and security headers incl. CSP)
+- docker-compose.prod.yml: only 80/443 exposed, db and server internal
+- deploy/backup.sh, restore.sh (single transaction), smoke-test.sh (safe on a
+  live system by default)
+- .gitattributes keeps shell scripts and Dockerfiles on LF for Windows users
+- dev compose now runs prisma generate before migrate
+---
+ .dockerignore                  |  11 +++
+ .gitattributes                 |   8 +++
+ deploy/.env.production.example |  23 +++++++
+ deploy/Caddyfile               |  37 ++++++++++
+ deploy/backup.sh               |  39 +++++++++++
+ deploy/restore.sh              |  31 +++++++++
+ deploy/smoke-test.sh           | 119 +++++++++++++++++++++++++++++++++
+ deploy/web.Dockerfile          |  15 +++++
+ docker-compose.prod.yml        |  71 ++++++++++++++++++++
+ docker-compose.yml             |   1 +
+ server/.dockerignore           |   8 +++
+ server/Dockerfile              |  36 +++++++---
+ server/docker-entrypoint.sh    |  13 ++++
+ 13 files changed, 403 insertions(+), 9 deletions(-)
+ create mode 100644 .dockerignore
+ create mode 100644 .gitattributes
+ create mode 100644 deploy/.env.production.example
+ create mode 100644 deploy/Caddyfile
+ create mode 100755 deploy/backup.sh
+ create mode 100755 deploy/restore.sh
+ create mode 100755 deploy/smoke-test.sh
+ create mode 100644 deploy/web.Dockerfile
+ create mode 100644 docker-compose.prod.yml
+ create mode 100644 server/.dockerignore
+ create mode 100755 server/docker-entrypoint.sh
+
+diff --git a/.dockerignore b/.dockerignore
+new file mode 100644
+index 0000000..e408f38
+--- /dev/null
++++ b/.dockerignore
+@@ -0,0 +1,11 @@
++# Context gốc dùng để build image web (deploy/web.Dockerfile)
++.git
++.github
++**/node_modules
++**/dist
++**/coverage
++**/.env
++**/.env.*
++server
++backups
++docs
+diff --git a/.gitattributes b/.gitattributes
+new file mode 100644
+index 0000000..801b1d5
+--- /dev/null
++++ b/.gitattributes
+@@ -0,0 +1,8 @@
++# Các file này chạy trong container/máy chủ Linux: luôn dùng LF kể cả khi checkout trên Windows
++# (CRLF làm hỏng script với lỗi "bad interpreter: /bin/sh^M").
++*.sh        text eol=lf
++Dockerfile  text eol=lf
++*.Dockerfile text eol=lf
++Caddyfile   text eol=lf
++*.yml       text eol=lf
++.dockerignore text eol=lf
+diff --git a/deploy/.env.production.example b/deploy/.env.production.example
+new file mode 100644
+index 0000000..10e9444
+--- /dev/null
++++ b/deploy/.env.production.example
+@@ -0,0 +1,23 @@
++# Sao chép thành .env ở thư mục gốc repo rồi điền giá trị thật:  cp deploy/.env.production.example .env
++# KHÔNG commit file .env (đã nằm trong .gitignore).
++
++# Tên miền (chỉ hostname, không có https://). Phải trỏ bản ghi A về IP máy chủ.
++DOMAIN=sanbong.example.com
++
++# Mật khẩu database. Dùng chuỗi hex để không có ký tự đặc biệt:  openssl rand -hex 24
++POSTGRES_PASSWORD=thay-bang-chuoi-hex-ngau-nhien
++
++# Khóa ký token đăng nhập, mỗi cái ít nhất 32 ký tự và KHÁC nhau:  openssl rand -base64 48
++JWT_SECRET=thay-bang-chuoi-ngau-nhien-thu-nhat-dai-it-nhat-32-ky-tu
++JWT_REFRESH_SECRET=thay-bang-chuoi-ngau-nhien-thu-hai-dai-it-nhat-32-ky-tu
++
++# Tài khoản chủ sân, chỉ dùng ở lần khởi động đầu tiên (tạo xong có thể xóa hai dòng mật khẩu).
++# Mật khẩu: ít nhất 12 ký tự, có chữ hoa, chữ thường và số.
++SEED_OWNER_EMAIL=chusan@example.com
++SEED_OWNER_PASSWORD=DoiMatKhauNayNgay2026
++
++# Tùy chọn
++# Chỉ cần nếu giao diện chạy ở domain khác với API (mặc định cùng domain, không cần CORS)
++# CLIENT_URL=https://app.example.com
++# MAX_PENDING_BOOKINGS_PER_USER=3
++# EXPIRY_JOB_INTERVAL_SECONDS=60
+diff --git a/deploy/Caddyfile b/deploy/Caddyfile
+new file mode 100644
+index 0000000..6704a38
+--- /dev/null
++++ b/deploy/Caddyfile
+@@ -0,0 +1,37 @@
++# Caddy: HTTPS tự động (Let's Encrypt), phục vụ giao diện và chuyển /api tới server.
++#   DOMAIN=sanbong.example.com        -> HTTPS thật (domain phải trỏ về máy chủ, mở cổng 80/443)
++#   DOMAIN=localhost                  -> HTTPS cục bộ với chứng chỉ tự ký (thử trên máy)
++#   DOMAIN=http://localhost           -> HTTP thường (thử/CI, không có HTTPS)
++{$DOMAIN} {
++	encode zstd gzip
++
++	header {
++		Strict-Transport-Security "max-age=31536000"
++		X-Content-Type-Options "nosniff"
++		X-Frame-Options "DENY"
++		Referrer-Policy "strict-origin-when-cross-origin"
++		Permissions-Policy "camera=(), microphone=(), geolocation=()"
++		# Giao diện chỉ tải script/kết nối từ chính domain này. 'unsafe-inline' chỉ cho style
++		# vì lịch tổng định vị khối bằng thuộc tính style.
++		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
++		-Server
++	}
++
++	handle /api/* {
++		reverse_proxy server:3000
++	}
++
++	handle {
++		root * /srv
++
++		# File build có hash trong tên: cache lâu. index.html luôn kiểm tra lại.
++		@assets path /assets/*
++		header @assets Cache-Control "public, max-age=31536000, immutable"
++		@pages not path /assets/*
++		header @pages Cache-Control "no-cache"
++
++		# Single-page app: đường dẫn không có file thì trả index.html
++		try_files {path} /index.html
++		file_server
++	}
++}
+diff --git a/deploy/backup.sh b/deploy/backup.sh
+new file mode 100755
+index 0000000..e52cfed
+--- /dev/null
++++ b/deploy/backup.sh
+@@ -0,0 +1,39 @@
++#!/usr/bin/env bash
++# Sao lưu database PostgreSQL thành file .sql.gz, giữ lại N bản gần nhất.
++#
++#   ./deploy/backup.sh                 # sao lưu vào ./backups, giữ 14 bản
++#   KEEP=30 BACKUP_DIR=/mnt/disk ./deploy/backup.sh
++#
++# Chạy mỗi đêm bằng cron (xem docs/DEPLOY.md). Nhớ chép file ra NƠI KHÁC (máy khác,
++# cloud storage): backup nằm cùng máy chủ sẽ mất cùng máy chủ.
++set -euo pipefail
++
++cd "$(dirname "$0")/.."
++
++COMPOSE=${COMPOSE:-"docker compose -f docker-compose.prod.yml"}
++BACKUP_DIR=${BACKUP_DIR:-./backups}
++KEEP=${KEEP:-14}
++
++mkdir -p "$BACKUP_DIR"
++file="$BACKUP_DIR/sanbong-$(date +%Y%m%d-%H%M%S).sql.gz"
++tmp="$file.tmp"
++trap 'rm -f "$tmp"' EXIT
++
++# pipefail: nếu pg_dump lỗi thì cả lệnh lỗi, không để lại file rỗng trông như backup thật
++# shellcheck disable=SC2086
++$COMPOSE exec -T db pg_dump -U sanbong --no-owner --clean --if-exists sanbong | gzip > "$tmp"
++
++# Kiểm tra file nén nguyên vẹn và pg_dump đã chạy đến cuối
++gzip -t "$tmp"
++if ! gzip -dc "$tmp" | tail -n 5 | grep -q "PostgreSQL database dump complete"; then
++  echo "❌ File backup không đầy đủ, đã hủy" >&2
++  exit 1
++fi
++
++mv "$tmp" "$file"
++
++# Xóa các bản cũ, chỉ giữ KEEP bản mới nhất
++# shellcheck disable=SC2012
++ls -1t "$BACKUP_DIR"/sanbong-*.sql.gz | tail -n +"$((KEEP + 1))" | xargs -r rm --
++
++echo "✅ Đã sao lưu: $file ($(du -h "$file" | cut -f1))"
+diff --git a/deploy/restore.sh b/deploy/restore.sh
+new file mode 100755
+index 0000000..51a4130
+--- /dev/null
++++ b/deploy/restore.sh
+@@ -0,0 +1,31 @@
++#!/usr/bin/env bash
++# Khôi phục database từ file backup .sql.gz. GHI ĐÈ toàn bộ dữ liệu hiện tại.
++#
++#   ./deploy/restore.sh backups/sanbong-20261120-030000.sql.gz
++set -euo pipefail
++
++cd "$(dirname "$0")/.."
++
++COMPOSE=${COMPOSE:-"docker compose -f docker-compose.prod.yml"}
++file=${1:?Cách dùng: ./deploy/restore.sh <file.sql.gz>}
++
++[ -f "$file" ] || { echo "❌ Không thấy file: $file" >&2; exit 1; }
++gzip -t "$file" || { echo "❌ File nén bị hỏng: $file" >&2; exit 1; }
++
++echo "⚠️  Thao tác này sẽ GHI ĐÈ toàn bộ dữ liệu hiện tại bằng: $file"
++if [ "${ASSUME_YES:-}" != "yes" ]; then
++  read -r -p "Gõ 'yes' để tiếp tục: " answer
++  [ "$answer" = "yes" ] || { echo "Đã hủy."; exit 1; }
++fi
++
++# Dừng server để không có ai ghi vào database trong lúc khôi phục
++# shellcheck disable=SC2086
++$COMPOSE stop server
++
++# Một transaction: nếu lỗi giữa chừng thì database giữ nguyên như cũ
++# shellcheck disable=SC2086
++gzip -dc "$file" | $COMPOSE exec -T db psql -U sanbong -d sanbong -v ON_ERROR_STOP=1 --single-transaction --quiet
++
++# shellcheck disable=SC2086
++$COMPOSE start server
++echo "✅ Đã khôi phục từ $file"
+diff --git a/deploy/smoke-test.sh b/deploy/smoke-test.sh
+new file mode 100755
+index 0000000..8b1033b
+--- /dev/null
++++ b/deploy/smoke-test.sh
+@@ -0,0 +1,119 @@
++#!/usr/bin/env bash
++# Kiểm tra nhanh một hệ thống đang chạy (local, CI hoặc production sau khi deploy).
++#
++#   BASE_URL=https://sanbong.example.com \
++#   OWNER_EMAIL=chusan@example.com OWNER_PASSWORD='...' ./deploy/smoke-test.sh
++#
++# Kiểm tra: giao diện, health, API công khai, đăng nhập chủ sân, không còn tài khoản demo
++# công khai, và luồng chính: khách đăng ký -> đặt sân -> nhận thông tin QR thanh toán.
++#
++# An toàn khi chạy trên hệ thống THẬT: mặc định KHÔNG đổi cấu hình và KHÔNG xác nhận cọc.
++# Script chỉ tạo một khách thử và một booking pending rồi hủy ngay.
++#   SMOKE_SET_BANK=yes  : nếu chưa có tài khoản ngân hàng, đặt tài khoản thử (chỉ dùng cho CI)
++#   SMOKE_CONFIRM=yes   : chủ sân xác nhận rồi hủy booking thử (để lại khoản hoàn cọc; chỉ dùng cho CI)
++set -euo pipefail
++
++BASE_URL=${BASE_URL:-http://localhost}
++OWNER_EMAIL=${OWNER_EMAIL:?Cần OWNER_EMAIL}
++OWNER_PASSWORD=${OWNER_PASSWORD:?Cần OWNER_PASSWORD}
++
++pass=0
++ok() { pass=$((pass + 1)); echo "  ✅ $1"; }
++fail() { echo "  ❌ $1" >&2; exit 1; }
++
++# Gọi API, in body ra stdout; lỗi HTTP thì dừng và in nội dung lỗi
++api() {
++  local method=$1 path=$2 token=${3:-} data=${4:-}
++  local args=(-sS -X "$method" "$BASE_URL/api$path" -H "Content-Type: application/json" -w $'\n%{http_code}')
++  [ -n "$token" ] && args+=(-H "Authorization: Bearer $token")
++  [ -n "$data" ] && args+=(-d "$data")
++  local out status body
++  out=$(curl "${args[@]}")
++  status=${out##*$'\n'}
++  body=${out%$'\n'*}
++  echo "$body"
++  [[ "$status" =~ ^2 ]] || { echo "HTTP $status $method $path: $body" >&2; return 1; }
++}
++
++status_of() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
++
++# Dừng nếu giá trị rỗng hoặc là "null" (jq in "null" khi không có trường)
++require_value() {
++  if [ -z "$1" ] || [ "$1" = null ]; then fail "$2"; fi
++}
++
++echo "▶ Smoke test: $BASE_URL"
++
++# 1. Giao diện và đường dẫn SPA
++curl -fsS "$BASE_URL/" | grep -q 'id="root"' || fail "Trang chủ không trả về giao diện"
++ok "Giao diện tải được"
++curl -fsS "$BASE_URL/book" | grep -q 'id="root"' || fail "Đường dẫn SPA /book không trả về index.html"
++ok "Đường dẫn SPA hoạt động (/book)"
++
++# 2. Header bảo mật do Caddy đặt (chỉ kiểm khi có Caddy phía trước)
++if curl -sI "$BASE_URL/" | grep -qi '^x-content-type-options: nosniff'; then ok "Có header bảo mật"; else fail "Thiếu header bảo mật"; fi
++
++# 3. Health và dữ liệu nền
++api GET /health | jq -e '.database == "connected"' >/dev/null || fail "Health: database chưa kết nối"
++ok "Health OK, database kết nối"
++[ "$(api GET /zones | jq '.zones | length')" = "6" ] || fail "Không đủ 6 vùng sân"
++ok "Có đủ 6 vùng sân"
++api GET /settings | jq -e '.settings.price_5 > 0' >/dev/null || fail "Không đọc được cấu hình"
++ok "Đọc được cấu hình công khai"
++
++# 4. Tài khoản chủ sân; tài khoản demo công khai KHÔNG được tồn tại
++owner_token=$(api POST /auth/login "" "{\"email\":\"$OWNER_EMAIL\",\"password\":\"$OWNER_PASSWORD\"}" | jq -r .accessToken)
++require_value "$owner_token" "Chủ sân không đăng nhập được"
++ok "Chủ sân đăng nhập được"
++demo=$(status_of -X POST "$BASE_URL/api/auth/login" -H "Content-Type: application/json" \
++  -d '{"email":"owner@sanbong.vn","password":"OwnerPass123"}')
++[ "$demo" = "401" ] || fail "Tài khoản demo công khai vẫn đăng nhập được (HTTP $demo)"
++ok "Tài khoản demo công khai không tồn tại"
++[ "$(status_of "$BASE_URL/api/bookings")" = "401" ] || fail "API booking không yêu cầu đăng nhập"
++ok "API cần đăng nhập thì bị chặn khi không có token"
++
++# 5. Tài khoản nhận cọc (QR chỉ có khi đã cấu hình). Không ghi đè cấu hình thật.
++bank_bin=$(api GET /settings | jq -r '.settings.bank_bin')
++if [ -z "$bank_bin" ] && [ "${SMOKE_SET_BANK:-}" = yes ]; then
++  api PUT /settings "$owner_token" '{"bank_bin":"970436","bank_account_no":"0123456789","bank_account_name":"SMOKE TEST"}' >/dev/null
++  bank_bin=970436
++  ok "Đã đặt tài khoản ngân hàng thử (SMOKE_SET_BANK)"
++fi
++
++# 6. Luồng khách: đăng ký -> xem giờ trống -> đặt sân -> thông tin QR
++email="smoke-$(date +%s)-$RANDOM@example.com"
++customer_token=$(api POST /auth/register "" "{\"email\":\"$email\",\"password\":\"SmokeTest2026a\",\"name\":\"Smoke Test\"}" | jq -r .accessToken)
++require_value "$customer_token" "Khách không đăng ký được"
++ok "Khách đăng ký được"
++
++day=$(date -u -d '+3 days' +%F 2>/dev/null || date -u -v+3d +%F)
++slot=$(api GET "/bookings/available?date=$day&fieldType=five&duration=60" | jq -r '.slots[0].startsAt')
++require_value "$slot" "Không có giờ trống để đặt thử ($day)"
++ok "Có giờ trống: $slot"
++
++booking=$(api POST /bookings "$customer_token" "{\"fieldType\":\"five\",\"startsAt\":\"$slot\",\"duration\":60}")
++booking_id=$(echo "$booking" | jq -r .booking.id)
++require_value "$booking_id" "Không đặt được sân"
++ok "Đặt sân thành công (pending)"
++
++payment=$(api GET "/bookings/$booking_id/payment" "$customer_token")
++echo "$payment" | jq -e '.payment.deposit > 0' >/dev/null || fail "Booking không có tiền cọc"
++ok "Booking có tiền cọc"
++if [ -n "$bank_bin" ]; then
++  echo "$payment" | jq -e '.payment.qrPayload | startswith("000201")' >/dev/null || fail "Không có mã QR thanh toán hợp lệ"
++  ok "Có mã QR VietQR cho tiền cọc"
++else
++  echo "  ⚠️  Bỏ qua kiểm tra QR: chủ sân chưa cấu hình tài khoản ngân hàng"
++fi
++
++# 7. Dọn dẹp để không chiếm giờ của người thật
++if [ "${SMOKE_CONFIRM:-}" = yes ]; then
++  api PATCH "/bookings/$booking_id/confirm" "$owner_token" '{}' | jq -e '.booking.status == "confirmed"' >/dev/null || fail "Chủ sân không xác nhận được"
++  ok "Chủ sân xác nhận đã nhận cọc (SMOKE_CONFIRM)"
++  api PATCH "/bookings/$booking_id/cancel" "$owner_token" >/dev/null
++else
++  api PATCH "/bookings/$booking_id/cancel" "$customer_token" >/dev/null
++fi
++ok "Đã hủy booking thử"
++
++echo "🎉 Đạt $pass kiểm tra"
+diff --git a/deploy/web.Dockerfile b/deploy/web.Dockerfile
+new file mode 100644
+index 0000000..70af41b
+--- /dev/null
++++ b/deploy/web.Dockerfile
+@@ -0,0 +1,15 @@
++# Image web: build client rồi phục vụ bằng Caddy (tự cấp HTTPS, proxy /api tới server).
++# Build từ thư mục gốc repo:  docker build -f deploy/web.Dockerfile .
++FROM node:22-alpine AS build
++WORKDIR /app/client
++COPY client/package.json client/package-lock.json ./
++RUN npm ci
++COPY client/ ./
++# Cùng một domain với API (Caddy proxy /api) nên không cần CORS
++ARG VITE_API_URL=/api
++ENV VITE_API_URL=$VITE_API_URL
++RUN npm run build
++
++FROM caddy:2-alpine
++COPY deploy/Caddyfile /etc/caddy/Caddyfile
++COPY --from=build /app/client/dist /srv
+diff --git a/docker-compose.prod.yml b/docker-compose.prod.yml
+new file mode 100644
+index 0000000..1fd9095
+--- /dev/null
++++ b/docker-compose.prod.yml
+@@ -0,0 +1,71 @@
++# Production: PostgreSQL + server + web (Caddy, HTTPS tự động).
++# Hướng dẫn đầy đủ: docs/DEPLOY.md
++#
++#   cp deploy/.env.production.example .env   # rồi điền giá trị thật
++#   docker compose -f docker-compose.prod.yml up -d --build
++#
++# Chỉ cổng 80/443 của web được mở ra ngoài; database và server nằm trong mạng nội bộ.
++name: sanbong
++
++services:
++  db:
++    image: postgres:16-alpine
++    restart: unless-stopped
++    environment:
++      POSTGRES_USER: sanbong
++      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Đặt POSTGRES_PASSWORD trong file .env}
++      POSTGRES_DB: sanbong
++    volumes:
++      - postgres_data:/var/lib/postgresql/data
++    healthcheck:
++      test: ["CMD-SHELL", "pg_isready -U sanbong -d sanbong"]
++      interval: 10s
++      timeout: 5s
++      retries: 10
++
++  server:
++    build:
++      context: ./server
++      target: runner
++    restart: unless-stopped
++    depends_on:
++      db:
++        condition: service_healthy
++    environment:
++      NODE_ENV: production
++      PORT: 3000
++      DATABASE_URL: postgresql://sanbong:${POSTGRES_PASSWORD}@db:5432/sanbong?schema=public
++      # Giao diện và API cùng một domain (Caddy proxy /api) nên KHÔNG cần CORS.
++      # Chỉ đặt CLIENT_URL nếu bạn phục vụ giao diện từ domain khác.
++      CLIENT_URL: ${CLIENT_URL:-}
++      TRUST_PROXY: 1
++      JWT_SECRET: ${JWT_SECRET:?Đặt JWT_SECRET trong file .env}
++      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Đặt JWT_REFRESH_SECRET trong file .env}
++      SEED_OWNER_EMAIL: ${SEED_OWNER_EMAIL:-}
++      SEED_OWNER_PASSWORD: ${SEED_OWNER_PASSWORD:-}
++      MAX_PENDING_BOOKINGS_PER_USER: ${MAX_PENDING_BOOKINGS_PER_USER:-3}
++      EXPIRY_JOB_INTERVAL_SECONDS: ${EXPIRY_JOB_INTERVAL_SECONDS:-60}
++    expose:
++      - "3000"
++
++  web:
++    build:
++      context: .
++      dockerfile: deploy/web.Dockerfile
++    restart: unless-stopped
++    depends_on:
++      - server
++    environment:
++      DOMAIN: ${DOMAIN:?Đặt DOMAIN trong file .env}
++    ports:
++      - "80:80"
++      - "443:443"
++      - "443:443/udp"
++    volumes:
++      - caddy_data:/data # chứng chỉ HTTPS, mất volume này sẽ phải xin lại
++      - caddy_config:/config
++
++volumes:
++  postgres_data:
++  caddy_data:
++  caddy_config:
+diff --git a/docker-compose.yml b/docker-compose.yml
+index dde06bc..209d4a0 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -33,6 +33,7 @@ services:
+     working_dir: /app
+     command: >
+       sh -c "
++        npx prisma generate &&
+         npx prisma migrate deploy &&
+         npx prisma db seed &&
+         npx tsx watch src/index.ts
+diff --git a/server/.dockerignore b/server/.dockerignore
+new file mode 100644
+index 0000000..3ffad92
+--- /dev/null
++++ b/server/.dockerignore
+@@ -0,0 +1,8 @@
++node_modules
++dist
++coverage
++.env
++.env.*
++!.env.example
++*.log
++.git
+diff --git a/server/Dockerfile b/server/Dockerfile
+index 04b3273..8f7d3ed 100644
+--- a/server/Dockerfile
++++ b/server/Dockerfile
+@@ -1,28 +1,46 @@
+-# Server Dockerfile — multi-stage build
++# Server Dockerfile: nhiều stage
++#   deps      : toàn bộ dependencies (dùng cho build và cho docker-compose.yml ở môi trường dev)
++#   build     : biên dịch TypeScript
++#   prod-deps : chỉ dependencies chạy thật + Prisma Client đã generate
++#   runner    : image production, chạy bằng user không phải root
+ FROM node:22-alpine AS base
+ WORKDIR /app
++# Prisma trên Alpine cần OpenSSL
++RUN apk add --no-cache openssl
+ 
+-# ─── Install dependencies ───
++# ─── Toàn bộ dependencies ───
+ FROM base AS deps
+-COPY package.json package-lock.json* ./
++COPY package.json package-lock.json ./
+ RUN npm ci
+ 
+ # ─── Build ───
+-FROM base AS build
+-COPY --from=deps /app/node_modules ./node_modules
++FROM deps AS build
+ COPY . .
++RUN npx prisma generate && npm run build
++
++# ─── Dependencies production ───
++# Prisma Client PHẢI được generate trong chính node_modules sẽ đưa vào image cuối.
++FROM base AS prod-deps
++COPY package.json package-lock.json ./
++RUN npm ci --omit=dev
++COPY prisma ./prisma
+ RUN npx prisma generate
+-RUN npm run build
+ 
+ # ─── Production ───
+ FROM base AS runner
+ ENV NODE_ENV=production
+ 
+-COPY --from=deps /app/node_modules ./node_modules
++COPY --from=prod-deps /app/node_modules ./node_modules
+ COPY --from=build /app/dist ./dist
+-COPY --from=build /app/prisma ./prisma
++COPY prisma ./prisma
+ COPY package.json ./
++COPY docker-entrypoint.sh ./
++RUN chmod +x docker-entrypoint.sh && chown -R node:node /app
+ 
++USER node
+ EXPOSE 3000
+ 
+-CMD ["sh", "-c", "npx prisma migrate deploy && node dist/index.js"]
++HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
++  CMD node -e "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
++
++ENTRYPOINT ["./docker-entrypoint.sh"]
+diff --git a/server/docker-entrypoint.sh b/server/docker-entrypoint.sh
+new file mode 100755
+index 0000000..90510b8
+--- /dev/null
++++ b/server/docker-entrypoint.sh
+@@ -0,0 +1,13 @@
++#!/bin/sh
++# Khởi động container production: migration -> dữ liệu nền -> server.
++# Script dừng ngay khi một bước lỗi, nên cấu hình sai sẽ hiện rõ thay vì chạy dở.
++set -e
++
++echo "▶ Chạy migration..."
++npx prisma migrate deploy
++
++echo "▶ Nạp dữ liệu nền (an toàn khi chạy lặp lại)..."
++node dist/scripts/seed.js
++
++echo "▶ Khởi động server..."
++exec node dist/index.js
+-- 
+2.43.0
+
+
+From 065c87a682e3c07d26422e97d2f5245e16d05ef0 Mon Sep 17 00:00:00 2001
+From: t <a@b.c>
+Date: Tue, 24 Nov 2026 02:22:00 +0000
+Subject: [PATCH 4/5] ci: build and smoke-test the production stack
+
+Builds the images with compose, checks Prisma Client inside the image, that
+the server is non-root and refuses weak config, runs the smoke test through
+Caddy, and does a backup/restore round trip.
+---
+ .github/workflows/ci.yml | 72 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 72 insertions(+)
+
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 0e08e8d..374032f 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -126,3 +126,75 @@ jobs:
+           NODE_ENV: test
+           CI: "true"
+         run: npm test
++
++  # ─── Stack production (Docker) ──────────────────────
++  # Dựng đúng stack như khi deploy thật rồi kiểm tra từ bên ngoài.
++  docker:
++    name: Production stack (Docker)
++    runs-on: ubuntu-latest
++    env:
++      COMPOSE: docker compose -f docker-compose.prod.yml
++    steps:
++      - uses: actions/checkout@v4
++
++      - name: Create .env for the stack
++        run: |
++          {
++            echo "DOMAIN=http://localhost"
++            echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)"
++            echo "JWT_SECRET=$(openssl rand -base64 48 | tr -d '\n')"
++            echo "JWT_REFRESH_SECRET=$(openssl rand -base64 48 | tr -d '\n')"
++            echo "SEED_OWNER_EMAIL=owner@example.com"
++            echo "SEED_OWNER_PASSWORD=CiSmokeTest2026Pass"
++          } > .env
++
++      - name: Validate compose file
++        run: $COMPOSE config -q
++
++      - name: Build and start the stack
++        run: $COMPOSE up -d --build --wait --wait-timeout 240
++
++      - name: Prisma Client is generated inside the production image
++        run: >
++          $COMPOSE exec -T server node -e
++          "const { PrismaClient } = require('@prisma/client'); new PrismaClient(); console.log('Prisma Client OK')"
++
++      - name: Server does not run as root
++        run: test "$($COMPOSE exec -T server id -u)" != "0"
++
++      - name: Smoke test (UI, API, owner login, booking, QR)
++        env:
++          BASE_URL: http://localhost
++          OWNER_EMAIL: owner@example.com
++          OWNER_PASSWORD: CiSmokeTest2026Pass
++          SMOKE_SET_BANK: "yes"
++          SMOKE_CONFIRM: "yes"
++        run: ./deploy/smoke-test.sh
++
++      - name: Server refuses weak production configuration
++        run: |
++          out=$(docker run --rm --entrypoint node -e NODE_ENV=production sanbong-server \
++            -e "require('./dist/lib/env.js')" 2>&1 || true)
++          echo "$out"
++          echo "$out" | grep -q "JWT_SECRET là bắt buộc"
++
++      - name: Backup and restore round trip
++        run: |
++          count() { $COMPOSE exec -T db psql -U sanbong -d sanbong -tAc "SELECT count(*) FROM bookings" | tr -d '[:space:]'; }
++          before=$(count)
++          test "$before" -ge 1
++          ./deploy/backup.sh
++          $COMPOSE exec -T db psql -U sanbong -d sanbong -c "DELETE FROM payments; DELETE FROM booking_zones; DELETE FROM bookings;"
++          test "$(count)" = "0"
++          ASSUME_YES=yes ./deploy/restore.sh "$(ls -t backups/sanbong-*.sql.gz | head -1)"
++          $COMPOSE up -d --wait --wait-timeout 120
++          test "$(count)" = "$before"
++
++      - name: Show logs when something failed
++        if: failure()
++        run: $COMPOSE logs --no-color --tail=200
++
++      - name: Tear down
++        if: always()
++        run: $COMPOSE down -v
++
+-- 
+2.43.0
+
+
+From e6784e8178a7a630db2cbd97333ce4399cdd7db8 Mon Sep 17 00:00:00 2001
+From: t <a@b.c>
+Date: Tue, 24 Nov 2026 02:22:00 +0000
+Subject: [PATCH 5/5] docs: deployment guide and portfolio README
+
+- docs/DEPLOY.md: VPS, DNS, HTTPS, first run, backups, updates, owner password
+  reset, monitoring, troubleshooting, known limits
+- README rewritten: engineering highlights, diagrams, accurate dev setup,
+  testing and API overview
+- move the project plan under docs/; ignore backups/
+---
+ .gitignore     |   3 +
+ README.md      | 271 ++++++++++++++++++++++++++++---------------------
+ docs/DEPLOY.md | 168 ++++++++++++++++++++++++++++++
+ 3 files changed, 327 insertions(+), 115 deletions(-)
+ create mode 100644 docs/DEPLOY.md
+
+diff --git a/.gitignore b/.gitignore
+index 1ab08f6..28a2867 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -30,3 +30,6 @@ server/prisma/*.db
+ 
+ # Docker
+ .docker/
++
++# Bản sao lưu database
++backups/
+diff --git a/README.md b/README.md
+index e79426d..afa632c 100644
+--- a/README.md
++++ b/README.md
+@@ -1,163 +1,204 @@
+ # ⚽ Hệ Thống Đặt Sân Bóng
+ 
+-Hệ thống đặt sân bóng đá mini online — fullstack project với mô hình "6 vùng" chống trùng lịch.
++[![CI](https://github.com/khanhtaii19/FootballApp/actions/workflows/ci.yml/badge.svg)](https://github.com/khanhtaii19/FootballApp/actions/workflows/ci.yml)
+ 
+-## 🏗 Kiến trúc
++Ứng dụng web đặt sân bóng đá mini cho một cụm sân (2 sân 7, mỗi sân 7 tách được thành 3 sân 5):
++khách xem giờ trống, đặt sân, chuyển khoản tiền cọc bằng mã **VietQR**; chủ sân quản lý bằng **lịch tổng** và xác nhận cọc.
+ 
+-```
+-┌─────────────┐      ┌──────────────┐      ┌──────────────┐
+-│   Client    │ ───► │   Server     │ ───► │  PostgreSQL  │
+-│  React+Vite │      │ Express+TS   │      │   + Prisma   │
+-│  Port 5173  │      │   Port 3000  │      │   Port 5432  │
+-└─────────────┘      └──────────────┘      └──────────────┘
+-```
++Dự án tập trung vào các bài toán thật của một hệ thống đặt chỗ: **không bao giờ đặt trùng** kể cả khi nhiều người bấm cùng lúc,
++giữ chỗ tạm có hạn, tiền cọc và hoàn cọc, và triển khai an toàn lên máy chủ thật.
++
++> 🔗 **Demo:** chưa deploy. Hướng dẫn triển khai từng bước tại [docs/DEPLOY.md](docs/DEPLOY.md).
+ 
+-## 🎯 Mô hình "6 vùng"
++## ✨ Điểm nhấn kỹ thuật
+ 
+-Mỗi cụm sân có 2 mặt cỏ, mỗi mặt 3 vùng:
++**1. Mô hình "6 vùng" biến bài toán sân ghép thành một quy tắc duy nhất.**
++Mỗi mặt cỏ chia 3 vùng; sân 5 chiếm 1 vùng, sân 7 chiếm cả 3. Hai booking xung đột khi **dùng chung ít nhất một vùng và thời gian chồng nhau**.
++Không có chuỗi `if/else` cho từng tổ hợp sân 5/sân 7.
+ 
+ ```
+ Sân 7 số 1:  [ A1 | A2 | A3 ]
+ Sân 7 số 2:  [ B1 | B2 | B3 ]
+ ```
+ 
+-- **Sân 5** = chiếm **1 vùng**
+-- **Sân 7** = chiếm **cả 3 vùng** của một mặt cỏ
+-- **Xung đột** = chung vùng + thời gian chồng nhau
+-- **Chống race condition** = PostgreSQL exclusion constraint ở tầng database
++**2. Chống trùng lịch ở tầng database, không chỉ trong code.**
++Kiểm tra "còn trống thì thêm" bằng code có race condition: hai request cùng thấy trống rồi cùng thêm.
++Giải pháp: *exclusion constraint* của PostgreSQL (`EXCLUDE USING gist (zone_id WITH =, tstzrange(starts_at, ends_at) WITH &&)`) làm chốt chặn cuối;
++tạo booking còn lấy một *advisory lock* để các giao dịch xếp hàng thay vì tranh nhau khóa. Prisma không hỗ trợ constraint này nên nó nằm trong migration SQL thuần.
++
++**3. Một lỗi đồng thời có thật đã được tìm ra và chứng minh bằng số liệu.**
++Khi nhiều request cùng chọn một vùng rảnh, chỉ một request thắng constraint, số còn lại bị từ chối oan dù vùng khác vẫn trống.
++Mô phỏng trên PostgreSQL thật: 8 request sân 5 cùng giờ chỉ thành công **3/8** với logic ban đầu và **6/8** (đúng bằng số vùng) sau khi thử lại với vùng khác.
++Test đồng thời chạy trong CI.
++
++**4. Giữ chỗ tạm không bao giờ "chết" chặn người khác.**
++Booking `pending` có hạn thanh toán. Job nền nhả chỗ mỗi phút, và việc dọn cũng chạy ngay khi có người đặt hoặc xem giờ trống,
++nên khoảng trễ của job không làm khách mất giờ. Xác nhận cọc là một câu lệnh nguyên tử, từ chối booking đã quá hạn.
++
++**5. Thanh toán QR tự viết, đối chiếu độc lập.**
++Chuỗi VietQR (EMVCo/NAPAS) được tạo trong [`server/src/lib/vietqr.ts`](server/src/lib/vietqr.ts) kèm CRC-16/CCITT;
++đã kiểm tra khớp giá trị chuẩn và khớp một cài đặt CRC độc lập bằng Python. Giao diện vẽ QR kèm đồng hồ đếm ngược và **tự cập nhật** khi chủ sân xác nhận.
++Tiền cọc, chính sách hoàn cọc (hủy trước X giờ, chủ sân hủy thì luôn hoàn) được lưu và kiểm thử.
++
++**6. Sẵn sàng cho production, kiểm tra bằng CI thật.**
++Server **từ chối khởi động** nếu cấu hình production thiếu hoặc yếu (secret mẫu, trùng nhau, quá ngắn...); không có tài khoản demo công khai ở production.
++Docker image chạy bằng user thường; Caddy tự cấp HTTPS và đặt header bảo mật. CI dựng nguyên stack production rồi chạy smoke test từ bên ngoài
++(đăng nhập, đặt sân, mã QR, sao lưu rồi khôi phục).
++
++## 🏗 Kiến trúc
++
++```mermaid
++flowchart LR
++    Browser["Trình duyệt<br/>React + TypeScript"] -->|HTTPS| Caddy
++    subgraph Docker["Docker Compose (production)"]
++        Caddy["Caddy<br/>HTTPS tự động · giao diện tĩnh"] -->|/api/*| Server["Server<br/>Express + TypeScript"]
++        Server --> DB[("PostgreSQL<br/>exclusion constraint")]
++        Server -. job mỗi phút .-> Expire["Nhả booking<br/>quá hạn thanh toán"]
++    end
++```
++
++Luồng đặt sân:
++
++```mermaid
++sequenceDiagram
++    participant K as Khách
++    participant S as Server
++    participant D as PostgreSQL
++    participant C as Chủ sân
++    K->>S: Đặt sân (ngày, loại sân, giờ)
++    S->>D: Lấy khóa, dọn booking quá hạn, chọn vùng, ghi booking pending
++    D-->>S: OK hoặc vi phạm no_overlap (thử lại vùng khác)
++    S-->>K: Booking + thông tin QR (VietQR, đếm ngược)
++    K->>K: Quét QR, chuyển khoản tiền cọc
++    C->>S: Xác nhận đã nhận cọc (đối chiếu mã SBxxxxxxxx)
++    S->>D: Ghi payment + đổi sang confirmed (một transaction)
++    S-->>K: Trang thanh toán tự cập nhật: "Đã xác nhận"
++```
+ 
+-## 🚀 Chạy nhanh
++## 🚀 Chạy trên máy (dev)
+ 
+-### Cách 1: Docker Compose (khuyến nghị)
++Cần Docker và Node.js 22.
+ 
+ ```bash
++# 1. Database + server (tự chạy migration và nạp dữ liệu mẫu)
+ docker compose up -d
++
++# 2. Giao diện
++cd client
++npm install
++npm run dev
+ ```
+ 
+-Backend: http://localhost:3000  
+-Frontend: http://localhost:5173
++- Giao diện: http://localhost:5173 · API: http://localhost:3000/api · Health: http://localhost:3000/api/health
++- Tài khoản demo (chỉ ở môi trường dev): chủ sân `owner@sanbong.vn` / `OwnerPass123`. Khách tự đăng ký trên giao diện.
+ 
+-### Cách 2: Chạy local
++Chạy server không qua Docker:
+ 
+ ```bash
+-# Terminal 1 — Database
+ docker compose up db -d
+-
+-# Terminal 2 — Server
+ cd server
+-cp .env.example .env
++cp .env.example .env          # DATABASE_URL trỏ tới cổng 5433 của compose
+ npm install
+ npx prisma migrate dev
+ npm run db:seed
+ npm run dev
++```
++
++## 🧪 Kiểm thử
+ 
+-# Terminal 3 — Client
++```bash
++# Server: unit test không cần database; integration test cần PostgreSQL (DATABASE_URL tới DB có chữ "test")
++cd server
++cp .env.test.example .env.test    # và tạo database sanbong_test
++npm test
++
++# Client: lint, build (kiểm tra kiểu) và test
+ cd client
+-npm install
+-npm run dev
++npm run lint && npm run build && npm test
++```
++
++Test tự từ chối chạy trên database không có chữ "test" (vì chúng xóa dữ liệu).
++CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) chạy: lint và kiểm tra kiểu, test server với PostgreSQL thật (gồm kiểm thử đồng thời),
++test client, và job **Production stack** dựng nguyên stack Docker để chạy [`deploy/smoke-test.sh`](deploy/smoke-test.sh).
++
++## 🌐 Triển khai
++
++Hướng dẫn đầy đủ (VPS, tên miền, HTTPS, sao lưu, khôi phục, đổi mật khẩu chủ sân, giám sát): **[docs/DEPLOY.md](docs/DEPLOY.md)**.
++
++```bash
++cp deploy/.env.production.example .env    # điền domain, mật khẩu, khóa bí mật
++docker compose -f docker-compose.prod.yml up -d --build
+ ```
+ 
+ ## 📁 Cấu trúc dự án
+ 
+ ```
+-lastproject/
+-├── client/              # React + TypeScript (Vite)
++├── client/                  # React + TypeScript (Vite)
+ │   └── src/
+-│       ├── pages/       # Trang của khách; pages/owner/ là trang chủ sân
+-│       ├── components/  # Layout, PaymentQr (QR + đếm ngược), OwnerActions...
+-│       ├── lib/         # api (tự làm mới token), session, format, schedule...
+-│       └── test/        # Tiện ích test (Vitest + Testing Library)
+-├── server/              # Express + TypeScript
+-│   ├── prisma/          # Schema & migrations
+-│   │   ├── schema.prisma
+-│   │   ├── seed.ts
+-│   │   └── migrations/
++│       ├── pages/           # Trang của khách; pages/owner/ là trang chủ sân
++│       ├── components/      # Layout, PaymentQr (QR + đếm ngược), OwnerActions...
++│       └── lib/             # api (tự làm mới token), format, schedule, countdown...
++├── server/                  # Express + TypeScript
++│   ├── prisma/              # schema, migrations (gồm exclusion constraint)
+ │   └── src/
+-│       ├── index.ts     # Entry point
+-│       ├── app.ts       # Express app
+-│       ├── lib/         # Prisma client, utils
+-│       ├── routes/      # API routes
+-│       ├── middleware/   # Auth, validation
+-│       └── tests/       # Vitest tests
+-├── docker-compose.yml
+-├── .github/workflows/ci.yml
+-└── README.md
++│       ├── routes/          # auth, bookings, blocks, settings, zones, health
++│       ├── services/        # nghiệp vụ: đặt sân, hết hạn, thanh toán, block
++│       ├── lib/             # env (fail-fast), vietqr, payment, time-utils, db-locks
++│       ├── middleware/      # auth, validate, rate-limit, request-logger
++│       ├── jobs/            # nhả booking quá hạn
++│       ├── scripts/         # seed, đặt lại mật khẩu chủ sân (chạy được trong image production)
++│       └── tests/
++├── deploy/                  # Caddyfile, web.Dockerfile, backup/restore/smoke-test, .env mẫu
++├── docs/                    # DEPLOY.md, kế hoạch dự án
++├── docker-compose.yml       # dev: database + server
++└── docker-compose.prod.yml  # production: database + server + Caddy
+ ```
+ 
+-## 🔐 Tài khoản demo (sau `npm run db:seed`)
+-
+-| Vai trò | Email | Mật khẩu |
+-|---------|-------|----------|
+-| Chủ sân | `owner@sanbong.vn` | `OwnerPass123` |
+-
+-Giao diện cấu hình (Phần 3): chạy client, đăng nhập chủ sân → chỉnh giá/giờ mở cửa → **Lưu cấu hình**.
++## 🔌 API (tóm tắt)
+ 
+-### Giao diện (Phần 6)
++| Method | Endpoint | Quyền | Mô tả |
++|---|---|---|---|
++| POST | `/api/auth/register` · `/login` · `/refresh` | Công khai | Tài khoản (đăng nhập sai quá 10 lần/15 phút bị khóa tạm theo IP) |
++| GET | `/api/settings` · `/api/zones` | Công khai | Cấu hình, 6 vùng sân |
++| PUT | `/api/settings` | Owner | Giá, giờ, cọc, chính sách hủy, tài khoản ngân hàng |
++| GET | `/api/bookings/available` | Công khai | Giờ trống theo ngày, loại sân, thời lượng |
++| POST | `/api/bookings` | Đăng nhập | Đặt sân (giữ chỗ tạm) |
++| GET | `/api/bookings?date=YYYY-MM-DD` | Đăng nhập | Danh sách (chủ sân thấy tất cả, khách thấy của mình) |
++| GET | `/api/bookings/:id/payment` | Chủ booking / Owner | Tiền cọc, nội dung chuyển khoản, chuỗi QR VietQR |
++| PATCH | `/api/bookings/:id/confirm` | Owner | Xác nhận đã nhận cọc |
++| PATCH | `/api/bookings/:id/cancel` | Chủ booking / Owner | Hủy, trả kết quả hoàn cọc |
++| PATCH | `/api/bookings/:id/refund` | Owner | Ghi nhận đã hoàn cọc |
++| GET/POST/DELETE | `/api/blocks` | Owner | Khóa vùng (bảo trì) |
++| GET | `/api/health` | Công khai | Tình trạng server và database |
+ 
+-Client gọi API qua `VITE_API_URL` (mặc định `http://localhost:3000/api`).
++## 🖥 Giao diện
+ 
+ | Đường dẫn | Ai dùng | Chức năng |
+ |---|---|---|
+-| `/book` | Mọi người | Chọn ngày, loại sân, thời lượng, giờ trống; xem giá và tiền cọc; đặt sân |
+-| `/bookings/:id/pay` | Khách | QR chuyển khoản, đồng hồ đếm ngược giữ chỗ, tự cập nhật khi chủ sân xác nhận |
+-| `/my-bookings` | Khách | Lịch sắp tới và lịch sử, hủy booking (hiển thị kết quả hoàn cọc) |
+-| `/owner` | Chủ sân | **Lịch tổng** dạng lưới 6 vùng theo ngày, thống kê trong ngày, khóa sân |
++| `/book` | Mọi người | Chọn ngày, loại sân, thời lượng, giờ trống; xem giá và tiền cọc |
++| `/bookings/:id/pay` | Khách | QR chuyển khoản, đếm ngược giữ chỗ, tự cập nhật khi chủ sân xác nhận |
++| `/my-bookings` | Khách | Lịch sắp tới/lịch sử, hủy và xem kết quả hoàn cọc |
++| `/owner` | Chủ sân | **Lịch tổng** lưới 6 vùng theo ngày, thống kê, khóa sân |
+ | `/owner/bookings` | Chủ sân | Chờ xác nhận, cần hoàn cọc, tìm theo mã chuyển khoản/tên/SĐT |
+-| `/owner/settings` | Chủ sân | Giá, giờ hoạt động, tiền cọc, chính sách hủy, tài khoản ngân hàng nhận cọc |
+-
+-Kiểm tra client: `cd client && npm run lint && npm run build && npm test`.
+-
+-### API Phần 3 (tóm tắt)
+-
+-| Method | Path | Quyền | Mô tả |
+-|--------|------|-------|--------|
+-| GET | `/api/settings` | Công khai | Đọc cấu hình |
+-| PUT | `/api/settings` | Owner | Cập nhật cấu hình |
+-| GET | `/api/zones` | Công khai | 6 vùng A1–B3 |
+-| GET/POST/DELETE | `/api/blocks` | Owner | Khóa vùng (bảo trì) |
+-
+-### API Phần 5: thanh toán và đặt cọc (tóm tắt)
+-
+-Luồng: khách đặt sân (giữ chỗ tạm) → xem QR chuyển khoản → chủ sân đối chiếu sao kê và xác nhận đã nhận cọc.
+-
+-| Method | Endpoint | Quyền | Mô tả |
+-|---|---|---|---|
+-| GET | `/api/bookings?date=YYYY-MM-DD` | Đăng nhập | Danh sách booking (chủ sân thấy tất cả, khách thấy của mình); lọc theo ngày giờ VN |
+-| GET | `/api/bookings/:id/payment` | Chủ booking / Owner | Tiền cọc, nội dung chuyển khoản, chuỗi QR VietQR (`qrPayload`), thông tin hoàn cọc |
+-| PATCH | `/api/bookings/:id/confirm` | Owner | Xác nhận đã nhận cọc. Body tùy chọn: `amount`, `method` (`bank_transfer`/`cash`), `transactionId` |
+-| PATCH | `/api/bookings/:id/cancel` | Chủ booking / Owner | Hủy; trả thêm `refund` (có hoàn cọc không, bao nhiêu, lý do) |
+-| PATCH | `/api/bookings/:id/refund` | Owner | Đánh dấu đã hoàn cọc cho khách |
+-
+-- **Tiền cọc** = `deposit_percent`% tổng tiền (mặc định 30%), làm tròn lên 1.000đ, chụp vào booking lúc đặt.
+-- **Chính sách hoàn cọc:** khách hủy trước giờ đá ít nhất `cancel_before_hours` giờ thì được hoàn đủ cọc, hủy sát giờ thì mất cọc; chủ sân hủy thì luôn hoàn.
+-- **Cấu hình ngân hàng** (Owner, `PUT /api/settings`): `bank_bin` (6 số), `bank_account_no`, `bank_account_name`. Chưa cấu hình thì API không trả `qrPayload`.
+-- **Mã nội dung chuyển khoản** (`SB` + 8 ký tự, ví dụ `SBH3IJ4K5L`) có trong mọi booking để chủ sân đối chiếu sao kê.
+-- Client chỉ cần vẽ `qrPayload` thành ảnh QR (ví dụ bằng `qrcode.react`); khách quét bằng app ngân hàng bất kỳ, số tiền và nội dung được điền sẵn.
++| `/owner/settings` | Chủ sân | Giá, giờ, cọc, chính sách hủy, tài khoản ngân hàng |
+ 
+-## 🧪 Testing
++## ⚠️ Giới hạn đã biết
+ 
+-```bash
+-cd server
+-npm test           # Chạy test một lần
+-npm run test:watch # Chạy test liên tục
+-```
+-
+-docker compose up -d db
+-cd server
+-npm run dev
++- Xác nhận đã nhận cọc do chủ sân bấm tay. Tự động hóa cần PayOS/VietQR kèm webhook (xử lý idempotency).
++- Chưa có email thông báo và đặt cố định hàng tuần.
++- Token lưu ở `localStorage` (rủi ro XSS); hướng nâng cấp là refresh token trong cookie `httpOnly`.
++- Chạy một instance server; bộ giới hạn đăng nhập dùng bộ nhớ (nhiều instance cần Redis).
+ 
+-## 📦 Tech Stack
++## 📦 Công nghệ
+ 
+-| Layer     | Technology                          |
+-|-----------|-------------------------------------|
+-| Frontend  | React, TypeScript, Vite             |
+-| Backend   | Express, TypeScript                 |
+-| Database  | PostgreSQL, Prisma ORM              |
+-| Auth      | JWT (access + refresh token), bcrypt|
+-| Validate  | Zod                                 |
+-| Test      | Vitest                              |
+-| CI/CD     | GitHub Actions                      |
+-| Container | Docker, Docker Compose              |
++| Lớp | Công nghệ |
++|---|---|
++| Giao diện | React 19, TypeScript, Vite, React Router, TanStack Query |
++| Backend | Node.js 22, Express, TypeScript, Zod |
++| Database | PostgreSQL 16, Prisma (kèm migration SQL cho exclusion constraint) |
++| Xác thực | JWT (access + refresh, tự làm mới ở client), bcrypt |
++| Kiểm thử | Vitest, Testing Library, integration test trên PostgreSQL thật |
++| Hạ tầng | Docker, Docker Compose, Caddy (HTTPS tự động), GitHub Actions |
+ 
+ ## 📋 Kế hoạch phát triển
+ 
+@@ -165,7 +206,7 @@ npm run dev
+ - [x] Phần 2: Tài khoản và phân quyền
+ - [x] Phần 3: Quản lý sân, giá, cấu hình
+ - [x] Phần 4: Lõi đặt sân và chống trùng ⭐
+-- [x] Phần 5: Giữ chỗ tạm, đặt cọc, hủy (tự hết hạn pending, giới hạn pending, QR VietQR + tiền cọc, hoàn cọc theo chính sách hủy; thanh toán tự động qua PayOS/webhook: chưa làm)
+-- [x] Phần 6: Giao diện React (đặt sân + thanh toán QR cho khách, lịch tổng + xử lý booking + cấu hình cho chủ sân)
+-- [ ] Phần 7: Đặt cố định hàng tuần
+-- [ ] Phần 8: Deploy & production
++- [x] Phần 5: Giữ chỗ tạm, đặt cọc, QR VietQR, hoàn cọc
++- [x] Phần 6: Giao diện React (khách và chủ sân)
++- [ ] Phần 7: Đặt cố định hàng tuần, email thông báo
++- [x] Phần 8: Sẵn sàng production (Docker, HTTPS, sao lưu, smoke test trong CI); còn việc: deploy thật và tìm người dùng thật
+diff --git a/docs/DEPLOY.md b/docs/DEPLOY.md
+new file mode 100644
+index 0000000..02d551c
+--- /dev/null
++++ b/docs/DEPLOY.md
+@@ -0,0 +1,168 @@
++# Hướng dẫn triển khai (production)
++
++Stack: **PostgreSQL + server (Node) + Caddy** chạy bằng Docker Compose trên một máy chủ.
++Caddy tự xin và gia hạn chứng chỉ HTTPS (Let's Encrypt), phục vụ giao diện và chuyển `/api` tới server.
++Chỉ cổng **80/443** mở ra Internet; database và server nằm trong mạng nội bộ của Docker.
++
++## Cần chuẩn bị
++
++- Một VPS Linux (Ubuntu 22.04/24.04), tối thiểu 1 vCPU và 2 GB RAM (build image cần bộ nhớ; chạy thường thì 1 GB đủ).
++- Một **tên miền** bạn quản lý được DNS.
++- Có thể SSH vào máy chủ.
++
++## 1. Chuẩn bị máy chủ
++
++```bash
++# Cài Docker (có sẵn Docker Compose)
++curl -fsSL https://get.docker.com | sudo sh
++sudo usermod -aG docker "$USER"   # đăng xuất rồi đăng nhập lại để có hiệu lực
++
++# Tường lửa: chỉ mở SSH, HTTP, HTTPS
++sudo ufw allow OpenSSH
++sudo ufw allow 80/tcp
++sudo ufw allow 443
++sudo ufw enable
++```
++
++> Đăng nhập SSH bằng khóa (không dùng mật khẩu) và không chạy ứng dụng bằng tài khoản root.
++
++## 2. Trỏ tên miền
++
++Tạo bản ghi **A** cho tên miền (ví dụ `sanbong.example.com`) trỏ về IP của máy chủ. Kiểm tra:
++
++```bash
++dig +short sanbong.example.com   # phải ra IP máy chủ
++```
++
++Phải trỏ xong trước khi chạy tiếp, nếu không Caddy không xin được chứng chỉ HTTPS.
++
++## 3. Lấy mã nguồn và cấu hình
++
++```bash
++git clone https://github.com/khanhtaii19/FootballApp.git sanbong
++cd sanbong
++cp deploy/.env.production.example .env
++chmod 600 .env
++```
++
++Sinh các giá trị bí mật rồi điền vào `.env`:
++
++```bash
++openssl rand -hex 24       # POSTGRES_PASSWORD
++openssl rand -base64 48    # JWT_SECRET
++openssl rand -base64 48    # JWT_REFRESH_SECRET (phải KHÁC JWT_SECRET)
++```
++
++Trong `.env`, sửa:
++
++| Biến | Ý nghĩa |
++|---|---|
++| `DOMAIN` | Tên miền, **không** có `https://` |
++| `POSTGRES_PASSWORD` | Mật khẩu database (dùng chuỗi hex) |
++| `JWT_SECRET`, `JWT_REFRESH_SECRET` | Khóa ký token, mỗi cái ≥ 32 ký tự và khác nhau |
++| `SEED_OWNER_EMAIL`, `SEED_OWNER_PASSWORD` | Tài khoản chủ sân tạo ở lần chạy đầu; mật khẩu ≥ 12 ký tự, có chữ hoa, chữ thường và số |
++
++Server **từ chối khởi động** nếu thiếu hoặc yếu các giá trị này, và báo rõ lý do trong log.
++Không có tài khoản demo nào được tạo ở production.
++
++## 4. Khởi động
++
++```bash
++docker compose -f docker-compose.prod.yml up -d --build
++docker compose -f docker-compose.prod.yml logs -f server   # Ctrl+C để thoát xem log
++```
++
++Lần đầu mất vài phút để build. Server tự chạy migration, nạp 6 vùng sân và cấu hình mặc định, tạo tài khoản chủ sân, rồi mới nhận request.
++
++## 5. Kiểm tra sau khi deploy
++
++```bash
++BASE_URL=https://sanbong.example.com \
++OWNER_EMAIL=chusan@example.com OWNER_PASSWORD='mật-khẩu-chủ-sân' \
++./deploy/smoke-test.sh
++```
++
++Script kiểm tra giao diện, health, đăng nhập chủ sân, xác nhận tài khoản demo công khai **không** tồn tại, và luồng khách đặt sân. Mặc định nó **không** đổi cấu hình thật và hủy booking thử ngay; chỉ để lại một tài khoản khách `smoke-...@example.com` và một booking đã hủy trong lịch sử.
++
++## 6. Thiết lập lần đầu trên giao diện
++
++1. Mở `https://tên-miền`, đăng nhập bằng tài khoản chủ sân.
++2. Vào **Cấu hình**: chọn ngân hàng nhận cọc, nhập số tài khoản và tên chủ tài khoản (cần để khách thấy mã QR), kiểm tra giá, giờ mở cửa, % cọc và chính sách hủy.
++3. Sau khi xong, xóa dòng `SEED_OWNER_PASSWORD` khỏi `.env` và chạy lại `docker compose -f docker-compose.prod.yml up -d`. Từ đó không cần giữ mật khẩu chủ sân trong file cấu hình.
++
++## Vận hành hằng ngày
++
++### Cập nhật phiên bản mới
++
++```bash
++cd sanbong
++git pull
++docker compose -f docker-compose.prod.yml up -d --build
++```
++
++Migration chạy tự động khi server khởi động. Nên **sao lưu trước** khi cập nhật (xem bên dưới).
++
++### Xem log và trạng thái
++
++```bash
++docker compose -f docker-compose.prod.yml ps
++docker compose -f docker-compose.prod.yml logs -f server   # log request dạng JSON, mỗi dòng một request
++docker compose -f docker-compose.prod.yml logs -f web      # Caddy (HTTPS, proxy)
++```
++
++Log request chỉ có phương thức, đường dẫn (không có query), mã trạng thái, thời gian và IP, không có token hay mật khẩu.
++
++### Sao lưu và khôi phục
++
++```bash
++./deploy/backup.sh                      # tạo backups/sanbong-YYYYMMDD-HHMMSS.sql.gz, giữ 14 bản gần nhất
++./deploy/restore.sh backups/<file>.sql.gz   # GHI ĐÈ dữ liệu hiện tại, có hỏi xác nhận
++```
++
++Sao lưu tự động mỗi đêm 3 giờ sáng (`crontab -e`):
++
++```cron
++0 3 * * * cd /home/USER/sanbong && ./deploy/backup.sh >> backups/backup.log 2>&1
++```
++
++**Quan trọng:** file backup nằm cùng máy chủ sẽ mất cùng máy chủ. Hãy chép ra nơi khác (máy khác, cloud storage), ví dụ bằng `rclone` hoặc `scp` định kỳ.
++Hãy **thử khôi phục ít nhất một lần** trên máy khác để chắc chắn backup dùng được. Khôi phục chạy trong một transaction nên nếu lỗi giữa chừng thì dữ liệu hiện tại giữ nguyên.
++
++### Quên mật khẩu chủ sân
++
++```bash
++docker compose -f docker-compose.prod.yml exec \
++  -e NEW_OWNER_PASSWORD='MatKhauMoi123456' \
++  server node dist/scripts/reset-owner-password.js chusan@example.com
++```
++
++### Giám sát
++
++Dùng một dịch vụ kiểm tra từ bên ngoài (UptimeRobot, Better Stack...) gọi `https://tên-miền/api/health` mỗi 5 phút; endpoint này trả `503` khi mất kết nối database. Các container có `restart: unless-stopped` nên tự dậy lại sau khi máy chủ khởi động lại.
++
++## Thử stack production trên máy của bạn
++
++```bash
++cp deploy/.env.production.example .env     # điền giá trị, đặt DOMAIN=localhost
++docker compose -f docker-compose.prod.yml up -d --build
++```
++
++- `DOMAIN=localhost`: HTTPS với chứng chỉ tự ký (trình duyệt sẽ cảnh báo, chọn tiếp tục).
++- `DOMAIN=http://localhost`: HTTP thường, không có HTTPS.
++
++## Xử lý sự cố
++
++| Triệu chứng | Nguyên nhân thường gặp |
++|---|---|
++| Server dừng ngay với `EnvError` | Thiếu/yếu biến môi trường; đọc danh sách lỗi trong `logs server` rồi sửa `.env` |
++| Server dừng với lỗi về `SEED_OWNER_PASSWORD` | Lần chạy đầu thiếu hoặc mật khẩu chủ sân quá yếu (cần ≥ 12 ký tự, chữ hoa, chữ thường, số) |
++| Trình duyệt báo không an toàn / không có HTTPS | DNS chưa trỏ đúng IP, hoặc cổng 80/443 bị chặn; xem `logs web` |
++| Đăng nhập báo "Quá nhiều lần thử" | Giới hạn 10 lần đăng nhập **sai** mỗi 15 phút cho mỗi IP; đợi hoặc khởi động lại `server` |
++| Khách không thấy mã QR | Chủ sân chưa nhập tài khoản ngân hàng ở **Cấu hình** |
++| Mất chứng chỉ sau khi xóa volume | Volume `caddy_data` chứa chứng chỉ; mất thì Caddy xin lại (có giới hạn tần suất của Let's Encrypt) |
++
++## Giới hạn đã biết
++
++- Chạy **một** instance server. Bộ giới hạn đăng nhập và job hết hạn dùng bộ nhớ/DB đơn giản, chưa thiết kế cho nhiều instance (cần Redis nếu mở rộng).
++- Token đăng nhập lưu ở `localStorage` của trình duyệt; hướng nâng cấp là đưa refresh token vào cookie `httpOnly`.
++- Xác nhận đã nhận cọc do chủ sân thao tác tay; thanh toán tự động (PayOS/webhook) và email thông báo chưa có.
+-- 
+2.43.0
+

@@ -7,6 +7,7 @@ import { router as settingsRouter } from "./routes/settings.js";
 import { router as zonesRouter } from "./routes/zones.js";
 import { router as blocksRouter } from "./routes/blocks.js";
 import { router as bookingsRouter } from "./routes/bookings.js";
+import { router as seriesRouter } from "./routes/series.js";
 
 const app = express();
 
@@ -29,6 +30,7 @@ app.use("/api", settingsRouter);
 app.use("/api", zonesRouter);
 app.use("/api", blocksRouter);
 app.use("/api", bookingsRouter);
+app.use("/api", seriesRouter);
 
 // ─── Error handler ──────────────────────────────────
 

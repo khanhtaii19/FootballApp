@@ -1,6 +1,7 @@
 import type { Prisma } from "@prisma/client";
 import prisma from "../lib/prisma.js";
 import { lockBookingCreation } from "../lib/db-locks.js";
+import { BOOKING_MAIL_INCLUDE, notifyBookingsExpired } from "./notifications.service.js";
 
 /**
  * Điều kiện lọc `booking_zones` đang THỰC SỰ giữ chỗ.
@@ -49,6 +50,13 @@ export async function expireStaleBookings(
     where: { bookingId: { in: ids }, booking: { status: "expired" } },
     data: { isActive: false },
   });
+
+  // Báo khách (ghi cùng transaction). Chỉ lấy những booking vừa thật sự hết hạn.
+  const expired = await tx.booking.findMany({
+    where: { id: { in: ids }, status: "expired" },
+    include: BOOKING_MAIL_INCLUDE,
+  });
+  await notifyBookingsExpired(tx, expired);
 
   return count;
 }

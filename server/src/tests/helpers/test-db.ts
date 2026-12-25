@@ -6,6 +6,9 @@ export async function resetBookingData() {
   await prisma.bookingZone.deleteMany();
   await prisma.payment.deleteMany();
   await prisma.booking.deleteMany();
+  await prisma.seriesConflict.deleteMany();
+  await prisma.recurringSeries.deleteMany();
+  await prisma.emailOutbox.deleteMany();
 }
 
 export async function resetUsers() {

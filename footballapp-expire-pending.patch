@@ -1,0 +1,726 @@
+From 7e63366c708dc8b983b3f3750a65731ee2f22798 Mon Sep 17 00:00:00 2001
+From: t <a@b.c>
+Date: Wed, 18 Nov 2026 03:13:09 +0000
+Subject: [PATCH 1/2] feat(booking): auto-expire pending bookings and cap
+ pending per user
+
+- booking-expiry.service: expireStaleBookings (frees zones of stale pending
+  bookings), runExpiryJob and liveHoldFilter (ignore stale holds in reads)
+- background job runs every minute (non-overlapping, errors logged), started
+  from index.ts with graceful shutdown
+- createBooking/createBlock expire stale holds right after taking the booking
+  lock, so a dead pending booking never blocks a new one
+- confirmBooking is now one atomic UPDATE that refuses expired bookings (409)
+- limit pending bookings per user (MAX_PENDING_BOOKINGS_PER_USER, default 3)
+---
+ README.md                                     |  4 +-
+ server/.env.example                           |  6 ++
+ server/src/index.ts                           | 22 ++++++-
+ server/src/jobs/expire-bookings.job.ts        | 44 +++++++++++++
+ server/src/lib/booking-limits.ts              | 11 ++++
+ server/src/lib/zone-overlap.ts                |  3 +-
+ server/src/services/blocks.service.ts         |  2 +
+ server/src/services/booking-expiry.service.ts | 65 +++++++++++++++++++
+ server/src/services/booking.service.ts        | 55 ++++++++++++----
+ 9 files changed, 195 insertions(+), 17 deletions(-)
+ create mode 100644 server/src/jobs/expire-bookings.job.ts
+ create mode 100644 server/src/lib/booking-limits.ts
+ create mode 100644 server/src/services/booking-expiry.service.ts
+
+diff --git a/README.md b/README.md
+index 0d218d4..521e819 100644
+--- a/README.md
++++ b/README.md
+@@ -126,8 +126,8 @@ npm run dev
+ - [x] Phần 1: Nền tảng (repo, Docker, Prisma, CI)
+ - [x] Phần 2: Tài khoản và phân quyền
+ - [x] Phần 3: Quản lý sân, giá, cấu hình
+-- [ ] Phần 4: Lõi đặt sân và chống trùng ⭐
+-- [ ] Phần 5: Giữ chỗ tạm, đặt cọc, hủy
++- [x] Phần 4: Lõi đặt sân và chống trùng ⭐
++- [ ] Phần 5: Giữ chỗ tạm, đặt cọc, hủy (đã có: tự hết hạn booking pending, giới hạn pending mỗi người; còn: thanh toán QR/cọc, chính sách hủy)
+ - [ ] Phần 6: Giao diện React
+ - [ ] Phần 7: Đặt cố định hàng tuần
+ - [ ] Phần 8: Deploy & production
+diff --git a/server/.env.example b/server/.env.example
+index 8c52616..cc0a7ec 100644
+--- a/server/.env.example
++++ b/server/.env.example
+@@ -13,3 +13,9 @@ JWT_SECRET=dev-secret-change-in-production
+ JWT_REFRESH_SECRET=dev-refresh-secret-change-in-production
+ JWT_EXPIRES_IN=15m
+ JWT_REFRESH_EXPIRES_IN=7d
++
++# Giữ chỗ (booking pending)
++# Số booking chờ thanh toán tối đa mỗi người (mặc định 3)
++MAX_PENDING_BOOKINGS_PER_USER=3
++# Chu kỳ job nhả booking quá hạn, tính bằng giây (mặc định 60)
++EXPIRY_JOB_INTERVAL_SECONDS=60
+diff --git a/server/src/index.ts b/server/src/index.ts
+index 1cf1d0b..9ad4b09 100644
+--- a/server/src/index.ts
++++ b/server/src/index.ts
+@@ -1,9 +1,29 @@
+ import "dotenv/config";
+ import app from "./app.js";
++import prisma from "./lib/prisma.js";
++import { startExpiryJob } from "./jobs/expire-bookings.job.js";
+ 
+ const PORT = process.env.PORT || 3000;
+ 
+-app.listen(PORT, () => {
++const server = app.listen(PORT, () => {
+   console.log(`🚀 Server running at http://localhost:${PORT}`);
+   console.log(`📋 Health check: http://localhost:${PORT}/api/health`);
+ });
++
++// Job nền: nhả booking pending quá hạn thanh toán
++const stopExpiryJob = startExpiryJob();
++
++// Tắt server gọn gàng: dừng job, đóng kết nối, ngắt Prisma
++function shutdown(signal: string) {
++  console.log(`\n${signal} nhận được, đang tắt server...`);
++  stopExpiryJob();
++  server.close(async () => {
++    await prisma.$disconnect();
++    process.exit(0);
++  });
++  // Nếu còn kết nối treo, ép thoát sau 10 giây
++  setTimeout(() => process.exit(1), 10_000).unref();
++}
++
++process.on("SIGTERM", () => shutdown("SIGTERM"));
++process.on("SIGINT", () => shutdown("SIGINT"));
+diff --git a/server/src/jobs/expire-bookings.job.ts b/server/src/jobs/expire-bookings.job.ts
+new file mode 100644
+index 0000000..dbee340
+--- /dev/null
++++ b/server/src/jobs/expire-bookings.job.ts
+@@ -0,0 +1,44 @@
++import { runExpiryJob } from "../services/booking-expiry.service.js";
++
++const DEFAULT_INTERVAL_SECONDS = 60;
++
++/** Chu kỳ chạy job (ms), đọc từ EXPIRY_JOB_INTERVAL_SECONDS, mặc định 60 giây. */
++export function getExpiryIntervalMs(): number {
++  const raw = Number(process.env.EXPIRY_JOB_INTERVAL_SECONDS);
++  const seconds = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_INTERVAL_SECONDS;
++  return seconds * 1000;
++}
++
++/**
++ * Khởi động job nền nhả các booking `pending` đã quá hạn thanh toán.
++ * - Không chạy chồng: lượt mới bị bỏ qua nếu lượt trước chưa xong.
++ * - Lỗi chỉ được ghi log, không làm sập server.
++ * - Trả về hàm dừng job (dùng khi tắt server).
++ */
++export function startExpiryJob(
++  intervalMs: number = getExpiryIntervalMs(),
++  run: () => Promise<number> = runExpiryJob
++): () => void {
++  let running = false;
++
++  const tick = async () => {
++    if (running) return;
++    running = true;
++    try {
++      const released = await run();
++      if (released > 0) {
++        console.log(`⏱️  Đã nhả ${released} booking hết hạn giữ chỗ`);
++      }
++    } catch (error) {
++      console.error("❌ Lỗi job hết hạn booking:", error);
++    } finally {
++      running = false;
++    }
++  };
++
++  void tick(); // dọn ngay khi server khởi động
++  const timer = setInterval(() => void tick(), intervalMs);
++  timer.unref(); // không giữ tiến trình sống chỉ vì job
++
++  return () => clearInterval(timer);
++}
+diff --git a/server/src/lib/booking-limits.ts b/server/src/lib/booking-limits.ts
+new file mode 100644
+index 0000000..ead7366
+--- /dev/null
++++ b/server/src/lib/booking-limits.ts
+@@ -0,0 +1,11 @@
++const DEFAULT_MAX_PENDING_PER_USER = 3;
++
++/**
++ * Số booking `pending` (đang giữ chỗ, chưa thanh toán) tối đa mỗi người.
++ * Chặn việc một tài khoản giữ chỗ vô hạn để khóa hết lịch.
++ * Đọc env mỗi lần gọi để test đổi được; giá trị sai thì dùng mặc định.
++ */
++export function getMaxPendingPerUser(): number {
++  const raw = Number(process.env.MAX_PENDING_BOOKINGS_PER_USER);
++  return Number.isInteger(raw) && raw > 0 ? raw : DEFAULT_MAX_PENDING_PER_USER;
++}
+diff --git a/server/src/lib/zone-overlap.ts b/server/src/lib/zone-overlap.ts
+index 73de220..85ce850 100644
+--- a/server/src/lib/zone-overlap.ts
++++ b/server/src/lib/zone-overlap.ts
+@@ -1,4 +1,5 @@
+ import prisma from "./prisma.js";
++import { liveHoldFilter } from "../services/booking-expiry.service.js";
+ 
+ /**
+  * Tìm booking_zone đang active chồng thời gian trên một trong các vùng.
+@@ -16,8 +17,8 @@ export async function findActiveZoneOverlap(
+ 
+   return prisma.bookingZone.findFirst({
+     where: {
++      ...liveHoldFilter(new Date()),
+       zoneId: { in: zoneIds },
+-      isActive: true,
+       startsAt: { lt: endsAt },
+       endsAt: { gt: startsAt },
+       ...(excludeBookingId ? { bookingId: { not: excludeBookingId } } : {}),
+diff --git a/server/src/services/blocks.service.ts b/server/src/services/blocks.service.ts
+index 9d58851..5c7ecd9 100644
+--- a/server/src/services/blocks.service.ts
++++ b/server/src/services/blocks.service.ts
+@@ -2,6 +2,7 @@ import prisma from "../lib/prisma.js";
+ import { findActiveZoneOverlap } from "../lib/zone-overlap.js";
+ import { isOverlapConstraintError } from "../lib/db-errors.js";
+ import { lockBookingCreation } from "../lib/db-locks.js";
++import { expireStaleBookings } from "./booking-expiry.service.js";
+ import type { CreateBlockInput } from "../validators/blocks.validator.js";
+ 
+ export class BlockError extends Error {
+@@ -48,6 +49,7 @@ export async function createBlock(ownerId: string, input: CreateBlockInput) {
+   try {
+     return await prisma.$transaction(async (tx) => {
+       await lockBookingCreation(tx);
++      await expireStaleBookings(tx, new Date());
+       const booking = await tx.booking.create({
+         data: {
+           userId: ownerId,
+diff --git a/server/src/services/booking-expiry.service.ts b/server/src/services/booking-expiry.service.ts
+new file mode 100644
+index 0000000..c2f270a
+--- /dev/null
++++ b/server/src/services/booking-expiry.service.ts
+@@ -0,0 +1,65 @@
++import type { Prisma } from "@prisma/client";
++import prisma from "../lib/prisma.js";
++import { lockBookingCreation } from "../lib/db-locks.js";
++
++/**
++ * Điều kiện lọc `booking_zones` đang THỰC SỰ giữ chỗ.
++ * Booking `pending` đã quá hạn không còn giữ chỗ, kể cả khi job chưa kịp
++ * chuyển nó sang `expired` (job chạy mỗi phút nên luôn có khoảng trễ).
++ */
++export function liveHoldFilter(now: Date): Prisma.BookingZoneWhereInput {
++  return {
++    isActive: true,
++    booking: {
++      OR: [
++        { status: { not: "pending" } },
++        { expiresAt: null },
++        { expiresAt: { gte: now } },
++      ],
++    },
++  };
++}
++
++/**
++ * Chuyển các booking `pending` quá hạn sang `expired` và nhả vùng.
++ * Gọi bên trong transaction đang giữ khóa xếp hàng (lockBookingCreation).
++ * Trả về số booking đã hết hạn.
++ */
++export async function expireStaleBookings(
++  tx: Prisma.TransactionClient,
++  now: Date = new Date()
++): Promise<number> {
++  const stale = await tx.booking.findMany({
++    where: { status: "pending", expiresAt: { lt: now } },
++    select: { id: true },
++  });
++  if (stale.length === 0) return 0;
++
++  const ids = stale.map((b) => b.id);
++
++  // Điều kiện status: "pending" giữ cho đúng nếu booking vừa được xác nhận/hủy
++  // trong lúc ta đang chạy (confirm/cancel không dùng khóa xếp hàng).
++  const { count } = await tx.booking.updateMany({
++    where: { id: { in: ids }, status: "pending" },
++    data: { status: "expired" },
++  });
++
++  // Chỉ nhả vùng của những booking THỰC SỰ vừa chuyển sang expired
++  await tx.bookingZone.updateMany({
++    where: { bookingId: { in: ids }, booking: { status: "expired" } },
++    data: { isActive: false },
++  });
++
++  return count;
++}
++
++/** Chạy một lượt dọn dẹp độc lập (dùng cho job nền). */
++export async function runExpiryJob(now: Date = new Date()): Promise<number> {
++  return prisma.$transaction(
++    async (tx) => {
++      await lockBookingCreation(tx);
++      return expireStaleBookings(tx, now);
++    },
++    { maxWait: 15_000, timeout: 20_000 }
++  );
++}
+diff --git a/server/src/services/booking.service.ts b/server/src/services/booking.service.ts
+index 6949296..7e9d074 100644
+--- a/server/src/services/booking.service.ts
++++ b/server/src/services/booking.service.ts
+@@ -3,6 +3,8 @@ import prisma from "../lib/prisma.js";
+ import { getAppSettings } from "./settings.service.js";
+ import { isOverlapConstraintError } from "../lib/db-errors.js";
+ import { lockBookingCreation } from "../lib/db-locks.js";
++import { getMaxPendingPerUser } from "../lib/booking-limits.js";
++import { expireStaleBookings, liveHoldFilter } from "./booking-expiry.service.js";
+ import {
+   vietnamToUtc,
+   minutesToTime,
+@@ -101,7 +103,7 @@ export async function getAvailableSlots(query: AvailableSlotsQuery): Promise<{
+   // Lấy TẤT CẢ booking_zones active trong ngày — chỉ 1 query
+   const busyPeriods: BusyPeriod[] = await prisma.bookingZone.findMany({
+     where: {
+-      isActive: true,
++      ...liveHoldFilter(new Date()),
+       startsAt: { lt: dayEndUtc },
+       endsAt: { gt: dayStartUtc },
+     },
+@@ -220,6 +222,21 @@ export async function createBooking(userId: string, input: CreateBookingInput) {
+         // Xếp hàng: chỉ một transaction được chọn vùng và ghi tại một thời điểm
+         await lockBookingCreation(tx);
+ 
++        // Nhả ngay các booking pending đã quá hạn (không phải đợi job nền)
++        await expireStaleBookings(tx, new Date());
++
++        // Giới hạn số booking đang giữ chỗ của mỗi người
++        const maxPending = getMaxPendingPerUser();
++        const pendingCount = await tx.booking.count({
++          where: { userId, status: "pending" },
++        });
++        if (pendingCount >= maxPending) {
++          throw new BookingError(
++            `Bạn đang có ${pendingCount} booking chờ thanh toán (tối đa ${maxPending}). Hãy thanh toán hoặc hủy bớt trước khi đặt thêm`,
++            429
++          );
++        }
++
+         // Tìm booking_zones active chồng thời gian
+         const busy = await tx.bookingZone.findMany({
+           where: {
+@@ -354,28 +371,40 @@ export async function cancelBooking(bookingId: string, userId: string, userRole:
+ // ─── API: Xác nhận booking (owner) ──────────────────
+ 
+ export async function confirmBooking(bookingId: string) {
+-  const booking = await prisma.booking.findUnique({
+-    where: { id: bookingId },
++  const now = new Date();
++
++  // Một câu lệnh nguyên tử: chỉ xác nhận khi vẫn đang pending VÀ chưa quá hạn.
++  // Tránh việc xác nhận một booking mà job nền vừa nhả chỗ cho người khác.
++  const { count } = await prisma.booking.updateMany({
++    where: {
++      id: bookingId,
++      status: "pending",
++      OR: [{ expiresAt: null }, { expiresAt: { gte: now } }],
++    },
++    data: { status: "confirmed", paidAt: now, expiresAt: null },
+   });
+ 
+-  if (!booking) {
+-    throw new BookingError("Không tìm thấy booking", 404);
+-  }
++  if (count === 0) {
++    const booking = await prisma.booking.findUnique({
++      where: { id: bookingId },
++      select: { status: true },
++    });
+ 
+-  if (booking.status !== "pending") {
++    if (!booking) {
++      throw new BookingError("Không tìm thấy booking", 404);
++    }
++    // pending nhưng quá hạn (job chưa kịp dọn) hoặc đã expired
++    if (booking.status === "pending" || booking.status === "expired") {
++      throw new BookingError("Booking đã hết hạn giữ chỗ, khách cần đặt lại", 409);
++    }
+     throw new BookingError(
+       `Chỉ xác nhận được booking đang chờ (hiện tại: ${booking.status})`,
+       400
+     );
+   }
+ 
+-  return prisma.booking.update({
++  return prisma.booking.findUniqueOrThrow({
+     where: { id: bookingId },
+-    data: {
+-      status: "confirmed",
+-      paidAt: new Date(),
+-      expiresAt: null, // Bỏ hạn giữ chỗ
+-    },
+     include: {
+       bookingZones: {
+         include: {
+-- 
+2.43.0
+
+
+From 482e4a026530aed6e8c059bf1948b5d8164fc397 Mon Sep 17 00:00:00 2001
+From: t <a@b.c>
+Date: Wed, 18 Nov 2026 03:13:09 +0000
+Subject: [PATCH 2/2] test(booking): cover pending expiry, lazy cleanup,
+ expired confirm and pending limit
+
+- unit tests for the expiry job scheduler and env-driven limits
+- integration tests for the expiry job, lazy cleanup, availability, confirm and limit
+- relax the per-user pending limit in test setup for concurrency tests
+---
+ server/src/tests/booking.integration.test.ts | 169 +++++++++++++++++++
+ server/src/tests/expiry.test.ts              | 132 +++++++++++++++
+ server/src/tests/setup.ts                    |   4 +
+ 3 files changed, 305 insertions(+)
+ create mode 100644 server/src/tests/expiry.test.ts
+
+diff --git a/server/src/tests/booking.integration.test.ts b/server/src/tests/booking.integration.test.ts
+index f11b8f4..ceb5db0 100644
+--- a/server/src/tests/booking.integration.test.ts
++++ b/server/src/tests/booking.integration.test.ts
+@@ -3,6 +3,7 @@ import request from "supertest";
+ import app from "../app.js";
+ import { generateTokens } from "../lib/jwt.js";
+ import prisma from "../lib/prisma.js";
++import { runExpiryJob } from "../services/booking-expiry.service.js";
+ import {
+   createUserWithRole,
+   getDescribeDb,
+@@ -391,4 +392,172 @@ describeDb("Booking Integration Tests", () => {
+     // Không có zone nào bị gán trùng
+     expect(new Set(assignedZones).size).toBe(assignedZones.length);
+   });
++
++  // ─── Hết hạn giữ chỗ (pending) ────────────────────
++
++  const bookAs = (
++    token: string,
++    fieldType: "five" | "seven",
++    startsAt: string,
++    duration = 60
++  ) =>
++    request(app)
++      .post("/api/bookings")
++      .set("Authorization", `Bearer ${token}`)
++      .send({ fieldType, startsAt, duration });
++
++  // Đẩy hạn giữ chỗ về quá khứ để mô phỏng "khách không thanh toán kịp"
++  const makeStale = (bookingId: string) =>
++    prisma.booking.update({
++      where: { id: bookingId },
++      data: { expiresAt: new Date(Date.now() - 60_000) },
++    });
++
++  it("Expiry: job expires stale pending bookings and releases their zones", async () => {
++    const res = await bookAs(customerToken, "seven", futureUtc(9, "18:00")).expect(201);
++    const id = res.body.booking.id;
++    await makeStale(id);
++
++    expect(await runExpiryJob()).toBe(1);
++
++    const booking = await prisma.booking.findUniqueOrThrow({
++      where: { id },
++      include: { bookingZones: true },
++    });
++    expect(booking.status).toBe("expired");
++    expect(booking.bookingZones).toHaveLength(3);
++    expect(booking.bookingZones.every((z) => !z.isActive)).toBe(true);
++
++    // Lượt thứ hai không còn gì để dọn
++    expect(await runExpiryJob()).toBe(0);
++  });
++
++  it("Expiry: job leaves live pending and confirmed bookings untouched", async () => {
++    const live = await bookAs(customerToken, "five", futureUtc(9, "17:00")).expect(201);
++    const toConfirm = await bookAs(customerToken, "five", futureUtc(9, "19:00")).expect(
++      201
++    );
++    await request(app)
++      .patch(`/api/bookings/${toConfirm.body.booking.id}/confirm`)
++      .set("Authorization", `Bearer ${ownerToken}`)
++      .expect(200);
++
++    expect(await runExpiryJob()).toBe(0);
++
++    for (const [id, status] of [
++      [live.body.booking.id, "pending"],
++      [toConfirm.body.booking.id, "confirmed"],
++    ] as const) {
++      const booking = await prisma.booking.findUniqueOrThrow({
++        where: { id },
++        include: { bookingZones: true },
++      });
++      expect(booking.status).toBe(status);
++      expect(booking.bookingZones.every((z) => z.isActive)).toBe(true);
++    }
++  });
++
++  it("Expiry: a stale pending booking no longer blocks a new one (no job needed)", async () => {
++    const startsAt = futureUtc(9, "19:00");
++    const first = await bookAs(customerToken, "seven", startsAt).expect(201);
++    await bookAs(customerToken, "seven", startsAt).expect(201);
++    await bookAs(customerToken, "seven", startsAt).expect(409); // hết 2 mặt cỏ
++
++    await makeStale(first.body.booking.id);
++
++    // Chưa chạy job, nhưng đặt vẫn thành công nhờ dọn ngay khi tạo booking
++    await bookAs(customerToken, "seven", startsAt).expect(201);
++
++    const old = await prisma.booking.findUniqueOrThrow({
++      where: { id: first.body.booking.id },
++    });
++    expect(old.status).toBe("expired");
++  });
++
++  it("Expiry: available slots ignore stale pending bookings", async () => {
++    const startsAt = futureUtc(9, "20:00");
++    const first = await bookAs(customerToken, "seven", startsAt).expect(201);
++    await bookAs(customerToken, "seven", startsAt).expect(201);
++
++    const url = `/api/bookings/available?date=${futureDate(9)}&fieldType=seven&duration=60`;
++    const before = await request(app).get(url).expect(200);
++    expect(
++      before.body.slots.find((s: { startTime: string }) => s.startTime === "20:00")
++    ).toBeUndefined();
++
++    await makeStale(first.body.booking.id);
++
++    const after = await request(app).get(url).expect(200);
++    const slot = after.body.slots.find(
++      (s: { startTime: string }) => s.startTime === "20:00"
++    );
++    expect(slot?.availableCount).toBe(1);
++  });
++
++  it("Expiry: owner cannot confirm a stale pending booking (409)", async () => {
++    const res = await bookAs(customerToken, "five", futureUtc(9, "21:00")).expect(201);
++    const id = res.body.booking.id;
++    await makeStale(id);
++
++    await request(app)
++      .patch(`/api/bookings/${id}/confirm`)
++      .set("Authorization", `Bearer ${ownerToken}`)
++      .expect(409);
++
++    const booking = await prisma.booking.findUniqueOrThrow({ where: { id } });
++    expect(booking.status).not.toBe("confirmed");
++
++    // Sau khi job chạy thì đã expired, vẫn không xác nhận được
++    await runExpiryJob();
++    await request(app)
++      .patch(`/api/bookings/${id}/confirm`)
++      .set("Authorization", `Bearer ${ownerToken}`)
++      .expect(409);
++  });
++
++  it("Pending limit: a user cannot hold more than the maximum pending bookings (429)", async () => {
++    const previous = process.env.MAX_PENDING_BOOKINGS_PER_USER;
++    process.env.MAX_PENDING_BOOKINGS_PER_USER = "2";
++
++    try {
++      const first = await bookAs(customerToken, "five", futureUtc(10, "17:00")).expect(
++        201
++      );
++      await bookAs(customerToken, "five", futureUtc(10, "19:00")).expect(201);
++      await bookAs(customerToken, "five", futureUtc(10, "21:00")).expect(429);
++
++      // Người dùng khác không bị ảnh hưởng
++      await bookAs(ownerToken, "five", futureUtc(10, "21:00")).expect(201);
++
++      // Hủy một booking thì đặt thêm được
++      await request(app)
++        .patch(`/api/bookings/${first.body.booking.id}/cancel`)
++        .set("Authorization", `Bearer ${customerToken}`)
++        .expect(200);
++      await bookAs(customerToken, "five", futureUtc(10, "22:00")).expect(201);
++    } finally {
++      if (previous === undefined) delete process.env.MAX_PENDING_BOOKINGS_PER_USER;
++      else process.env.MAX_PENDING_BOOKINGS_PER_USER = previous;
++    }
++  });
++
++  it("Pending limit: stale pending bookings do not count towards the limit", async () => {
++    const previous = process.env.MAX_PENDING_BOOKINGS_PER_USER;
++    process.env.MAX_PENDING_BOOKINGS_PER_USER = "1";
++
++    try {
++      const first = await bookAs(customerToken, "five", futureUtc(11, "17:00")).expect(
++        201
++      );
++      await bookAs(customerToken, "five", futureUtc(11, "19:00")).expect(429);
++
++      await makeStale(first.body.booking.id);
++
++      // Booking cũ đã quá hạn nên không còn chiếm "suất" pending
++      await bookAs(customerToken, "five", futureUtc(11, "19:00")).expect(201);
++    } finally {
++      if (previous === undefined) delete process.env.MAX_PENDING_BOOKINGS_PER_USER;
++      else process.env.MAX_PENDING_BOOKINGS_PER_USER = previous;
++    }
++  });
+ });
+diff --git a/server/src/tests/expiry.test.ts b/server/src/tests/expiry.test.ts
+new file mode 100644
+index 0000000..0830bc5
+--- /dev/null
++++ b/server/src/tests/expiry.test.ts
+@@ -0,0 +1,132 @@
++import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
++import { getMaxPendingPerUser } from "../lib/booking-limits.js";
++
++// Job import service → prisma; mock để unit test không cần database
++vi.mock("../services/booking-expiry.service.js", () => ({
++  runExpiryJob: vi.fn(async () => 0),
++}));
++
++const { startExpiryJob, getExpiryIntervalMs } =
++  await import("../jobs/expire-bookings.job.js");
++
++describe("getMaxPendingPerUser", () => {
++  const original = process.env.MAX_PENDING_BOOKINGS_PER_USER;
++
++  afterEach(() => {
++    if (original === undefined) delete process.env.MAX_PENDING_BOOKINGS_PER_USER;
++    else process.env.MAX_PENDING_BOOKINGS_PER_USER = original;
++  });
++
++  it("defaults to 3 when unset", () => {
++    delete process.env.MAX_PENDING_BOOKINGS_PER_USER;
++    expect(getMaxPendingPerUser()).toBe(3);
++  });
++
++  it("reads a valid positive integer from env", () => {
++    process.env.MAX_PENDING_BOOKINGS_PER_USER = "5";
++    expect(getMaxPendingPerUser()).toBe(5);
++  });
++
++  it.each(["0", "-2", "abc", "1.5", ""])("falls back to default for %j", (v) => {
++    process.env.MAX_PENDING_BOOKINGS_PER_USER = v;
++    expect(getMaxPendingPerUser()).toBe(3);
++  });
++});
++
++describe("getExpiryIntervalMs", () => {
++  const original = process.env.EXPIRY_JOB_INTERVAL_SECONDS;
++
++  afterEach(() => {
++    if (original === undefined) delete process.env.EXPIRY_JOB_INTERVAL_SECONDS;
++    else process.env.EXPIRY_JOB_INTERVAL_SECONDS = original;
++  });
++
++  it("defaults to 60 seconds", () => {
++    delete process.env.EXPIRY_JOB_INTERVAL_SECONDS;
++    expect(getExpiryIntervalMs()).toBe(60_000);
++  });
++
++  it("reads seconds from env and ignores invalid values", () => {
++    process.env.EXPIRY_JOB_INTERVAL_SECONDS = "30";
++    expect(getExpiryIntervalMs()).toBe(30_000);
++    process.env.EXPIRY_JOB_INTERVAL_SECONDS = "0";
++    expect(getExpiryIntervalMs()).toBe(60_000);
++    process.env.EXPIRY_JOB_INTERVAL_SECONDS = "abc";
++    expect(getExpiryIntervalMs()).toBe(60_000);
++  });
++});
++
++describe("startExpiryJob", () => {
++  beforeEach(() => {
++    vi.useFakeTimers();
++    vi.spyOn(console, "log").mockImplementation(() => {});
++    vi.spyOn(console, "error").mockImplementation(() => {});
++  });
++
++  afterEach(() => {
++    vi.useRealTimers();
++    vi.restoreAllMocks();
++  });
++
++  it("runs immediately on start and then every interval", async () => {
++    const run = vi.fn(async () => 0);
++    const stop = startExpiryJob(1000, run);
++
++    await vi.advanceTimersByTimeAsync(0);
++    expect(run).toHaveBeenCalledTimes(1);
++
++    await vi.advanceTimersByTimeAsync(3000);
++    expect(run).toHaveBeenCalledTimes(4);
++
++    stop();
++  });
++
++  it("stops running after the returned stop function is called", async () => {
++    const run = vi.fn(async () => 0);
++    const stop = startExpiryJob(1000, run);
++
++    await vi.advanceTimersByTimeAsync(1000);
++    const callsBeforeStop = run.mock.calls.length;
++    stop();
++
++    await vi.advanceTimersByTimeAsync(5000);
++    expect(run).toHaveBeenCalledTimes(callsBeforeStop);
++  });
++
++  it("does not overlap runs while the previous one is still going", async () => {
++    let finish: () => void = () => {};
++    const run = vi.fn(
++      () =>
++        new Promise<number>((resolve) => {
++          finish = () => resolve(0);
++        })
++    );
++    const stop = startExpiryJob(1000, run);
++
++    await vi.advanceTimersByTimeAsync(5000); // 5 lần tick nhưng lượt đầu chưa xong
++    expect(run).toHaveBeenCalledTimes(1);
++
++    finish();
++    await vi.advanceTimersByTimeAsync(1000);
++    expect(run).toHaveBeenCalledTimes(2);
++
++    stop();
++  });
++
++  it("keeps running after a failed run and logs the error", async () => {
++    const run = vi
++      .fn<() => Promise<number>>()
++      .mockRejectedValueOnce(new Error("db down"))
++      .mockResolvedValue(2);
++    const stop = startExpiryJob(1000, run);
++
++    await vi.advanceTimersByTimeAsync(0);
++    expect(console.error).toHaveBeenCalled();
++
++    await vi.advanceTimersByTimeAsync(1000);
++    expect(run).toHaveBeenCalledTimes(2);
++    expect(console.log).toHaveBeenCalled(); // đã nhả 2 booking
++
++    stop();
++  });
++});
+diff --git a/server/src/tests/setup.ts b/server/src/tests/setup.ts
+index 1267fd1..cc7349b 100644
+--- a/server/src/tests/setup.ts
++++ b/server/src/tests/setup.ts
+@@ -11,3 +11,7 @@ if (url) {
+     );
+   }
+ }
++
++// Nhiều test tạo hàng chục booking pending từ một khách; nới giới hạn mỗi
++// người để không cản các test đó. Test giới hạn tự đặt lại giá trị riêng.
++process.env.MAX_PENDING_BOOKINGS_PER_USER ??= "1000";
+-- 
+2.43.0
+

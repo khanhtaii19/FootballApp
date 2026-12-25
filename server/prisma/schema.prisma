@@ -23,7 +23,9 @@ model User {
   createdAt    DateTime  @default(now()) @map("created_at")
   updatedAt    DateTime  @updatedAt @map("updated_at")
 
-  bookings Booking[]
+  bookings         Booking[]
+  seriesAsCustomer RecurringSeries[] @relation("SeriesCustomer")
+  seriesCreated    RecurringSeries[] @relation("SeriesCreator")
 
   @@map("users")
 }
@@ -81,13 +83,20 @@ model Booking {
   cancelledAt  DateTime?    @map("cancelled_at") @db.Timestamptz
   refundAmount Int          @default(0) @map("refund_amount") // Tiền cọc phải hoàn khi hủy (VND)
   note        String?
+  // Lịch cố định hàng tuần: buổi này thuộc chuỗi nào, và là buổi của ngày nào (giờ VN)
+  seriesId       String?   @map("series_id")
+  occurrenceDate DateTime? @map("occurrence_date") @db.Date
+  reminderSentAt DateTime? @map("reminder_sent_at") @db.Timestamptz // Đã gửi email nhắc giờ đá
   createdAt   DateTime      @default(now()) @map("created_at")
   updatedAt   DateTime      @updatedAt @map("updated_at")
 
-  user         User          @relation(fields: [userId], references: [id])
+  user         User             @relation(fields: [userId], references: [id])
+  series       RecurringSeries? @relation(fields: [seriesId], references: [id], onDelete: SetNull)
   bookingZones BookingZone[]
   payments     Payment[]
 
+  @@unique([seriesId, occurrenceDate]) // Mỗi ngày của một chuỗi chỉ có tối đa một buổi (kể cả đã hủy)
+  @@index([seriesId])
   @@index([userId])
   @@index([status])
   @@index([startsAt, endsAt])
@@ -154,3 +163,83 @@ enum PaymentStatus {
   completed
   refunded
 }
+
+// ─── Lịch cố định hàng tuần ─────────────────────────
+
+enum SeriesStatus {
+  active
+  cancelled
+}
+
+/// Chuỗi đặt sân lặp lại mỗi tuần (do chủ sân tạo cho khách quen).
+/// Mỗi buổi là một Booking riêng; job nền sinh thêm các tuần sắp tới.
+model RecurringSeries {
+  id          String       @id @default(cuid())
+  userId      String       @map("user_id") // Khách đá
+  createdById String       @map("created_by_id") // Chủ sân tạo chuỗi
+  fieldType   FieldType    @map("field_type")
+  startDate   DateTime     @map("start_date") @db.Date // Ngày của buổi đầu tiên (giờ VN); thứ trong tuần suy ra từ đây
+  endDate     DateTime?    @map("end_date") @db.Date // Null = lặp tới khi hủy
+  startTime   String       @map("start_time") // "19:00" giờ VN
+  duration    Int // phút
+  status      SeriesStatus @default(active)
+  note        String?
+  cancelledAt DateTime?    @map("cancelled_at") @db.Timestamptz
+  createdAt   DateTime     @default(now()) @map("created_at")
+  updatedAt   DateTime     @updatedAt @map("updated_at")
+
+  user      User             @relation("SeriesCustomer", fields: [userId], references: [id])
+  createdBy User             @relation("SeriesCreator", fields: [createdById], references: [id])
+  bookings  Booking[]
+  conflicts SeriesConflict[]
+
+  @@index([userId])
+  @@index([status])
+  @@map("recurring_series")
+}
+
+/// Ngày của chuỗi không giữ được chỗ (bị trùng). Ghi lại để báo cho chủ sân/khách
+/// và để job không thử lại mãi.
+model SeriesConflict {
+  id             String   @id @default(cuid())
+  seriesId       String   @map("series_id")
+  occurrenceDate DateTime @map("occurrence_date") @db.Date
+  reason         String
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  series RecurringSeries @relation(fields: [seriesId], references: [id], onDelete: Cascade)
+
+  @@unique([seriesId, occurrenceDate])
+  @@map("series_conflicts")
+}
+
+// ─── Email (transactional outbox) ───────────────────
+
+enum EmailStatus {
+  pending
+  sending
+  sent
+  failed
+}
+
+/// Hàng đợi email. Email được ghi cùng transaction với thay đổi booking,
+/// worker nền gửi sau và thử lại khi lỗi.
+model EmailOutbox {
+  id            String      @id @default(cuid())
+  to            String
+  subject       String
+  text          String
+  html          String?
+  status        EmailStatus @default(pending)
+  attempts      Int         @default(0)
+  nextAttemptAt DateTime    @default(now()) @map("next_attempt_at") @db.Timestamptz
+  lockedAt      DateTime?   @map("locked_at") @db.Timestamptz
+  lastError     String?     @map("last_error")
+  dedupeKey     String?     @unique @map("dedupe_key") // Chống gửi trùng một sự kiện
+  createdAt     DateTime    @default(now()) @map("created_at")
+  sentAt        DateTime?   @map("sent_at") @db.Timestamptz
+
+  @@index([status, nextAttemptAt])
+  @@map("email_outbox")
+}
+

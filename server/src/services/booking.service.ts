@@ -3,6 +3,14 @@ import prisma from "../lib/prisma.js";
 import { getAppSettings } from "./settings.service.js";
 import { isOverlapConstraintError } from "../lib/db-errors.js";
 import { lockBookingCreation } from "../lib/db-locks.js";
+import { pickZones } from "../lib/zone-picker.js";
+import {
+  BOOKING_MAIL_INCLUDE,
+  notifyBookingCancelled,
+  notifyBookingConfirmed,
+  notifyBookingCreated,
+  notifyRefundPaid,
+} from "./notifications.service.js";
 import { getMaxPendingPerUser } from "../lib/booking-limits.js";
 import { calculateDeposit, evaluateRefund, getPaymentCode } from "../lib/payment.js";
 import { buildVietQrPayload } from "../lib/vietqr.js";
@@ -271,31 +279,15 @@ export async function createBooking(userId: string, input: CreateBookingInput) {
         });
         const busyZoneIds = new Set(busy.map((b) => b.zoneId));
 
-        // Chọn vùng
-        let selectedZoneIds: string[];
-
-        if (input.fieldType === "five") {
-          // Tìm bất kỳ vùng rảnh nào
-          const freeZone = zones.find((z) => !busyZoneIds.has(z.id));
-          if (!freeZone) {
-            throw new BookingError("Không còn sân 5 trống trong khung giờ này", 409);
-          }
-          selectedZoneIds = [freeZone.id];
-        } else {
-          // Tìm mặt cỏ rảnh (cả 3 vùng phải free)
-          let freeSurfaceZones: typeof zones | null = null;
-          for (const surface of ["A", "B"]) {
-            const surfaceZones = zones.filter((z) => z.surface === surface);
-            const allFree = surfaceZones.every((z) => !busyZoneIds.has(z.id));
-            if (allFree) {
-              freeSurfaceZones = surfaceZones;
-              break;
-            }
-          }
-          if (!freeSurfaceZones) {
-            throw new BookingError("Không còn sân 7 trống trong khung giờ này", 409);
-          }
-          selectedZoneIds = freeSurfaceZones.map((z) => z.id);
+        // Chọn vùng (sân 5: một vùng rảnh; sân 7: một mặt cỏ rảnh cả 3 vùng)
+        const selectedZoneIds = pickZones(input.fieldType, zones, busyZoneIds);
+        if (!selectedZoneIds) {
+          throw new BookingError(
+            input.fieldType === "five"
+              ? "Không còn sân 5 trống trong khung giờ này"
+              : "Không còn sân 7 trống trong khung giờ này",
+            409
+          );
         }
 
         // Tạo booking
@@ -325,7 +317,7 @@ export async function createBooking(userId: string, input: CreateBookingInput) {
         });
 
         // Trả về booking đầy đủ
-        return tx.booking.findUniqueOrThrow({
+        const full = await tx.booking.findUniqueOrThrow({
           where: { id: booking.id },
           include: {
             bookingZones: {
@@ -333,8 +325,13 @@ export async function createBooking(userId: string, input: CreateBookingInput) {
                 zone: { select: { id: true, name: true, surface: true } },
               },
             },
+            user: { select: { name: true, email: true, phone: true } },
           },
         });
+
+        // Email cho khách và chủ sân: ghi cùng transaction, gửi sau bởi worker nền
+        await notifyBookingCreated(tx, full);
+        return full;
       },
       // Chờ khóa xếp hàng có thể lâu hơn mặc định (2s/5s) khi runner chậm
       { maxWait: 15_000, timeout: 20_000 }
@@ -397,7 +394,7 @@ export async function cancelBooking(bookingId: string, userId: string, userRole:
       data: { isActive: false },
     });
 
-    return tx.booking.findUniqueOrThrow({
+    const full = await tx.booking.findUniqueOrThrow({
       where: { id: bookingId },
       include: {
         bookingZones: {
@@ -406,8 +403,19 @@ export async function cancelBooking(bookingId: string, userId: string, userRole:
           },
         },
         payments: PAYMENT_SELECT,
+        user: { select: { name: true, email: true, phone: true } },
       },
     });
+
+    // Email: khách luôn được báo (kèm hoàn cọc); chủ sân khi khách hủy booking đã xác nhận
+    if (full.fieldType !== "block") {
+      await notifyBookingCancelled(tx, full, {
+        cancelledByOwner: userRole === "owner",
+        wasConfirmed: booking.status === "confirmed",
+        refund,
+      });
+    }
+    return full;
   });
 
   return { booking: withPaymentCode(updated), refund };
@@ -465,6 +473,12 @@ export async function confirmBooking(bookingId: string, input: ConfirmBookingInp
         },
       });
     }
+
+    const full = await tx.booking.findUniqueOrThrow({
+      where: { id: bookingId },
+      include: BOOKING_MAIL_INCLUDE,
+    });
+    await notifyBookingConfirmed(tx, full);
     return true;
   });
 
@@ -586,18 +600,24 @@ export async function markRefunded(bookingId: string) {
     throw new BookingError("Booking này không có khoản cọc nào cần hoàn", 400);
   }
 
-  const { count } = await prisma.payment.updateMany({
-    where: { bookingId, status: "completed" },
-    data: { status: "refunded" },
-  });
-  if (count === 0) {
-    throw new BookingError("Khoản cọc của booking này đã được hoàn trước đó", 409);
-  }
+  // Đổi trạng thái khoản cọc và ghi email báo khách trong cùng một transaction
+  const updated = await prisma.$transaction(async (tx) => {
+    const { count } = await tx.payment.updateMany({
+      where: { bookingId, status: "completed" },
+      data: { status: "refunded" },
+    });
+    if (count === 0) {
+      throw new BookingError("Khoản cọc của booking này đã được hoàn trước đó", 409);
+    }
 
-  const updated = await prisma.booking.findUniqueOrThrow({
-    where: { id: bookingId },
-    include: { payments: PAYMENT_SELECT },
+    const full = await tx.booking.findUniqueOrThrow({
+      where: { id: bookingId },
+      include: { payments: PAYMENT_SELECT, ...BOOKING_MAIL_INCLUDE },
+    });
+    await notifyRefundPaid(tx, full, booking.refundAmount);
+    return full;
   });
+
   return withPaymentCode(updated);
 }
 

@@ -1,4 +1,5 @@
 import { runExpiryJob } from "../services/booking-expiry.service.js";
+import { startPeriodicJob } from "./periodic.js";
 
 const DEFAULT_INTERVAL_SECONDS = 60;
 
@@ -9,36 +10,16 @@ export function getExpiryIntervalMs(): number {
   return seconds * 1000;
 }
 
-/**
- * Khởi động job nền nhả các booking `pending` đã quá hạn thanh toán.
- * - Không chạy chồng: lượt mới bị bỏ qua nếu lượt trước chưa xong.
- * - Lỗi chỉ được ghi log, không làm sập server.
- * - Trả về hàm dừng job (dùng khi tắt server).
- */
+/** Job nền nhả các booking `pending` đã quá hạn thanh toán. */
 export function startExpiryJob(
   intervalMs: number = getExpiryIntervalMs(),
   run: () => Promise<number> = runExpiryJob
 ): () => void {
-  let running = false;
-
-  const tick = async () => {
-    if (running) return;
-    running = true;
-    try {
-      const released = await run();
-      if (released > 0) {
-        console.log(`⏱️  Đã nhả ${released} booking hết hạn giữ chỗ`);
-      }
-    } catch (error) {
-      console.error("❌ Lỗi job hết hạn booking:", error);
-    } finally {
-      running = false;
-    }
-  };
-
-  void tick(); // dọn ngay khi server khởi động
-  const timer = setInterval(() => void tick(), intervalMs);
-  timer.unref(); // không giữ tiến trình sống chỉ vì job
-
-  return () => clearInterval(timer);
+  return startPeriodicJob({
+    name: "hết hạn booking",
+    intervalMs,
+    run,
+    summarize: (released) =>
+      released > 0 ? `⏱️  Đã nhả ${released} booking hết hạn giữ chỗ` : null,
+  });
 }
